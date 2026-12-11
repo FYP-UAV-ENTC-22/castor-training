@@ -211,6 +211,8 @@ def main() -> int:
         "setpoint_step_scale": float(env["setpoint_step_scale"]),
         "setpoint_max_speed": float(env.get("setpoint_max_speed") or 0.0),
         "setpoint_leash": float(env["setpoint_leash"]),
+        # each action component clamped to +-action_clip before the step (castor_policy does the same); null: none
+        "action_clip": float(env["action_clip"]) if env.get("action_clip") is not None else None,
         "velocity_filter_s": 0.0,
         "velocity_gain": 1.0,
         "drone_speed_soft": float(env.get("drone_speed_soft_limit") or 0.0),
@@ -250,7 +252,7 @@ def main() -> int:
             "slots": [{"file": s["file"], "sha256": s["sha256"]} for s in slots],
             "point_local": [0.0, 0.0, 0.0],      # this task reports the body origin: the point PX4 estimates and RAPTOR flies
         },
-        "training": {k: flight[k] for k in ("setpoint_step_scale", "setpoint_max_speed", "setpoint_leash")}
+        "training": {k: flight[k] for k in ("setpoint_step_scale", "setpoint_max_speed", "setpoint_leash", "action_clip")}
                     | {"goal_achieved_range": float(env["goal_achieved_range"]),
                        "goal_achieved_ori_range": float(env["goal_achieved_ori_range"])},
         "flight": flight,
