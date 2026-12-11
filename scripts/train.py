@@ -197,6 +197,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         os.makedirs(os.path.join(log_dir, "params", "rig"), exist_ok=True)
         for name in ("rig.yaml", "spawn.yaml", "rig.urdf"):
             shutil.copyfile(rig_dir(env_cfg.rig) / name, os.path.join(log_dir, "params", "rig", name))
+        if (rig_dir(env_cfg.rig) / "meshes").is_dir():  # castor-cad's meshes the URDF draws
+            shutil.copytree(rig_dir(env_cfg.rig) / "meshes", os.path.join(log_dir, "params", "rig", "meshes"))
 
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
