@@ -27,7 +27,7 @@ the one that task resolved to; a rollout and a short training run with the same 
 
 import math
 
-from castor_training.assets import FLYCASTOR_S500_CFG
+from castor_training.assets import FLYCASTOR_S500_CFG, LEGACY_RIG, articulation_cfg, read_summary, rig_dir
 from castor_training.vehicle import FlightStackCfg
 
 import isaaclab.envs.mdp as mdp
@@ -121,6 +121,12 @@ class CastorHoverEnvCfg(DirectMARLEnvCfg):
     action_spaces = dict.fromkeys(possible_agents, 3)  # a position setpoint increment
     observation_spaces = dict.fromkeys(possible_agents, (42 + num_drones) * history_len)
     state_space = 30 + 18 * num_drones
+
+    # The rig: a folder written by castor-main's castor_assets.training_rig (assets/rig.py), set by train.py --setup.
+    # Empty: the legacy rig every policy before castor-training was trained on. The agents, their spaces, the robot and
+    # the rig-dependent numbers below follow the rig when the environment is made (resolve_rig). A string, not None:
+    # Isaac Lab's Hydra bridge will not put a string where the default is None.
+    rig: str = ""
 
     # robot
     robot_cfg: ArticulationCfg = FLYCASTOR_S500_CFG.replace(prim_path="/World/envs/env_.*/flycastor")
@@ -267,6 +273,32 @@ class CastorHoverEnvCfg(DirectMARLEnvCfg):
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=1, env_spacing=8.0, replicate_physics=True)
 
     events = EventCfg()
+
+    def resolve_rig(self) -> dict:
+        """Fit the config to its rig: the robot, one agent per drone and its spaces, the payload mass range and the
+        rotors' speed at reset. The legacy rig is what the defaults above describe, so it changes nothing. Returns the
+        rig's summary. Called when the environment is made, after every override; calling it again changes nothing.
+        """
+        d = rig_dir(self.rig)
+        summary = read_summary(d)
+        if d.resolve() == LEGACY_RIG.resolve():
+            return summary
+        n = int(summary["num_drones"])
+        built = articulation_cfg(d)
+        self.robot_cfg.spawn.asset_path = built.spawn.asset_path
+        self.robot_cfg.spawn.usd_dir = built.spawn.usd_dir
+        self.robot_cfg.init_state.joint_pos = built.init_state.joint_pos
+        self.possible_agents = [f"falcon{i + 1}" for i in range(n)]
+        self.num_drones = n
+        self.action_spaces = dict.fromkeys(self.possible_agents, 3)
+        self.observation_spaces = dict.fromkeys(self.possible_agents, (42 + n) * self.history_len)
+        self.state_space = 30 + 18 * n
+        # the payload (with its rig) within 20 % of its nominal mass, as the legacy rig's 0.4 kg +- 20 %
+        mass = float(summary["payload"]["mass"])
+        self.events.randomize_mass.params["mass_distribution_params"] = (0.8 * mass, 1.2 * mass)
+        # rotors at reset at the speed that holds each drone and its share of the payload: thrust = k omega^2
+        self.initial_rotor_speed = math.sqrt(float(summary["hover_thrust_per_motor"]) / self.motor_thrust_coeff)
+        return summary
 
 
 @configclass

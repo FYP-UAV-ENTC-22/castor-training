@@ -56,6 +56,8 @@ class CastorHoverEnv(DirectMARLEnv):
     cfg: CastorHoverEnvCfg
 
     def __init__(self, cfg: CastorHoverEnvCfg, render_mode: str | None = None, **kwargs):
+        # the agents, their spaces and the robot follow the rig (env_cfg.py), before the base class reads them
+        cfg.resolve_rig()
         super().__init__(cfg, render_mode, **kwargs)
 
         # body indices

@@ -50,7 +50,8 @@ parser.add_argument(
     "--setup",
     type=str,
     default=None,
-    help="Train what this castor-main setup flies: its runner thresholds become env overrides ('active': setups/ACTIVE).",
+    help="Train what this castor-main setup flies ('active': setups/ACTIVE): its rig (built by castor-main's "
+    "castor_assets, with one agent per drone) and its runner thresholds become env overrides.",
 )
 
 
@@ -93,6 +94,7 @@ simulation_app = app_launcher.app
 import gymnasium as gym
 import os
 import random
+import shutil
 from datetime import datetime
 
 import skrl
@@ -185,6 +187,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             )
 
         print(f"[INFO] Loading model checkpoint from: {resume_path}")
+
+    # fit the config to its rig (the agents, their spaces, the robot), as the environment will, so env.yaml is what
+    # trains; and keep the rig with the run, for the policy package (scripts/package.py)
+    if hasattr(env_cfg, "resolve_rig"):
+        env_cfg.resolve_rig()
+        from castor_training.assets import rig_dir
+
+        os.makedirs(os.path.join(log_dir, "params", "rig"), exist_ok=True)
+        for name in ("rig.yaml", "spawn.yaml", "rig.urdf"):
+            shutil.copyfile(rig_dir(env_cfg.rig) / name, os.path.join(log_dir, "params", "rig", name))
 
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
