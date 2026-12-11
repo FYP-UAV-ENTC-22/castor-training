@@ -1,54 +1,61 @@
 # Copyright (c) 2022-2025, The Isaac Lab Project Developers.
+# Copyright (c) 2026, CASTOR (FYP-UAV-ENTC-22).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+"""The CASTOR hover environment: N drones carry a payload on cables to a goal pose (configuration: env_cfg.py).
+
+The rig is one articulation rooted at the payload (assets/). Each drone's agent gives a position setpoint increment at
+50 Hz (planning/setpoint.py); RAPTOR turns the setpoint into rotor speeds on every physics step (controllers/
+raptor.py); the motor model turns those into the forces applied to the rotor bodies. Between the simulated bodies and
+both controllers sits the model of the aircraft's flight stack (vehicle/flight_stack.py), unless the config turns it
+off. All agents share one reward; an episode ends for all of them together, since the cables connect them.
+
+Ported from the MARL extension's MARLHoverEnv (RAPTOR mode), with the code of its other modes (geometric and INDI
+controllers, ACCBR, full observations) and of the S500 task's noise and delay stand-ins removed.
+"""
 
 from __future__ import annotations
 
-import copy
 import math
-import numpy as np
 import torch
 from collections.abc import Sequence
 
-from castor_training.controllers import GeometricController, IndiController, RaptorController
-from castor_training.controllers.motor_model import RotorMotor
 from castor_training.common import CapturedStep
-from castor_training.controllers.raptor import action_to_omega, assemble_observation
+from castor_training.controllers import RaptorController, action_to_omega, assemble_observation
+from castor_training.controllers.motor_model import RotorMotor
 from castor_training.planning import SetpointIntegrator, policy_frame
 from castor_training.rewards import downwash_reward
-from castor_training.tasks.managerbased.mdp_llc.utils import get_drone_pdist, get_drone_rpos
 from castor_training.vehicle import FlightStack, raptor_core_observation
 
 import isaaclab.sim as sim_utils
-from isaaclab.assets import Articulation, RigidObject
+from isaaclab.assets import Articulation
 from isaaclab.envs import DirectMARLEnv
 from isaaclab.markers import VisualizationMarkers
 from isaaclab.sensors import ContactSensor
 from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
-from isaaclab.utils import CircularBuffer, DelayBuffer
+from isaaclab.utils import CircularBuffer
 from isaaclab.utils.math import (
     compute_pose_error,
     euler_xyz_from_quat,
     matrix_from_quat,
+    quat_apply_inverse,
     quat_error_magnitude,
-    quat_from_angle_axis,
     quat_from_euler_xyz,
     quat_inv,
     quat_mul,
-    quat_apply_inverse,
     quat_unique,
     sample_uniform,
 )
 
-from .marl_hover_env_cfg import MARLHoverEnvCfg
+from .env_cfg import CastorHoverEnvCfg
 
 
-class MARLHoverEnv(DirectMARLEnv):
-    cfg: MARLHoverEnvCfg
+class CastorHoverEnv(DirectMARLEnv):
+    cfg: CastorHoverEnvCfg
 
-    def __init__(self, cfg: MARLHoverEnvCfg, render_mode: str | None = None, **kwargs):
+    def __init__(self, cfg: CastorHoverEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
 
         # body indices
@@ -56,65 +63,34 @@ class MARLHoverEnv(DirectMARLEnv):
         self._falcon_rotor_idx = self.robot.find_bodies(cfg.falcon_rotor_names)[0]
         self._payload_idx = self.robot.find_bodies(cfg.payload_name)[0]
         self._rope_idx = self.robot.find_bodies(cfg.rope_name)[0]
-        # The cable body at the drone end. A rigid rod is one body, so both ends are the same.
-        self._rope_top_idx = self.robot.find_bodies(cfg.rope_top_name or cfg.rope_name)[0]
+        self._rope_top_idx = self.robot.find_bodies(cfg.rope_top_name)[0]
 
         self._keep_com_offsets_cached()
 
-        # configuration
         self._num_drones = len(self._falcon_idx)
-        self._control_mode = cfg.control_mode
 
-        # # observation buffers
+        # each agent's last history_len observation frames
         self._observation_buffers = {}
         for agent in self.cfg.possible_agents:
             self._observation_buffers[agent] = CircularBuffer(cfg.history_len, self.num_envs, device=self.device)
 
-        # action buffers
-        # buffers
+        # rotor forces and the reaction torque on each drone body
         self._forces = torch.zeros(self.num_envs, len(self._falcon_rotor_idx), 3, device=self.device)
         self._moments = torch.zeros(self.num_envs, len(self._falcon_idx), 3, device=self.device)
-        # self.setpoint_delay_buffers = {}
-        # for agent in self.cfg.possible_agents:
-        #     self.setpoint_delay_buffers[agent] = DelayBuffer(cfg.max_delay, self.num_envs, device=self.device)
-        #     self.setpoint_delay_buffers[agent].set_time_lag(cfg.constant_delay)
-        self._setpoints = {}
         self.prev_actions = {}
         for agent in self.cfg.possible_agents:
-            self._setpoints[agent] = {}
-            if self._control_mode == "geometric":
-                self.prev_actions[agent] = torch.zeros(self.num_envs, 12, device=self.device)
-            elif self._control_mode == "ACCBR":
-                self.prev_actions[agent] = torch.zeros(self.num_envs, 5, device=self.device)
-            elif self._control_mode == "raptor":
-                self.prev_actions[agent] = torch.zeros(self.num_envs, 3, device=self.device)
+            self.prev_actions[agent] = torch.zeros(self.num_envs, 3, device=self.device)
 
+        # each drone's true state, at the point the task calls its position (cfg.drone_point)
         self.drone_positions = torch.zeros(self.num_envs, self._num_drones, 3, device=self.device)
         self.drone_orientations = torch.zeros(self.num_envs, self._num_drones, 4, device=self.device)
         self.drone_orientations[..., 0] = 1.0
         self.drone_rot_matrices = torch.zeros(self.num_envs, self._num_drones, 3, 3, device=self.device)
         self.drone_linear_velocities = torch.zeros(self.num_envs, self._num_drones, 3, device=self.device)
         self.drone_angular_velocities = torch.zeros(self.num_envs, self._num_drones, 3, device=self.device)
-        self.drone_linear_accelerations = torch.zeros(self.num_envs, self._num_drones, 3, device=self.device)
-        self.drone_angular_accelerations = torch.zeros(self.num_envs, self._num_drones, 3, device=self.device)
-        self._drone_jerk = torch.zeros(self.num_envs, self._num_drones, 3, device=self.device)
-        self._drone_prev_acc = torch.zeros(self.num_envs, self._num_drones, 3, device=self.device)
 
-        # outer loop controller
-        self.geo_controllers = {}
-        self._indi_controllers = {}
-        self.raptor = None
-        if self._control_mode == "raptor":
-            # A single frozen policy replaces both the geometric and the INDI loop, and is
-            # evaluated for every drone of every environment in one batched call.
-            self.raptor = RaptorController(self.num_envs, self._num_drones, self.device)
-        else:
-            for i in range(self._num_drones):
-                self.geo_controllers[i] = GeometricController(self.num_envs, self._control_mode)
-                self._indi_controllers[i] = IndiController(self.num_envs)
-        self._ll_counter = 0
-        self._constant_yaw = torch.zeros([self.num_envs, 1], device=self.device)
-        self._zeros = torch.zeros([self.num_envs, 3], device=self.device)
+        # The inner loop: one frozen RAPTOR policy, evaluated for every drone of every environment in one batched call.
+        self.raptor = RaptorController(self.num_envs, self._num_drones, self.device)
 
         # The position setpoint each drone's RAPTOR is given: absolute, seeded from the drone on every reset, moved
         # by the high-level policy (planning/setpoint.py).
@@ -131,8 +107,6 @@ class MARLHoverEnv(DirectMARLEnv):
         # and Wi-Fi links, the ESCs (vehicle/flight_stack.py). None: both controllers are given the true state.
         self.stack: FlightStack | None = None
         if cfg.flight_stack is not None:
-            if self._control_mode != "raptor" or cfg.low_level_decimation != 1 or cfg.raptor_native_every is None:
-                raise ValueError("flight_stack needs RAPTOR called on every physics step, as PX4 calls it")
             self.stack = FlightStack(
                 cfg.flight_stack, self.num_envs, self._num_drones, self.sim.get_physics_dt(), self.device
             )
@@ -141,8 +115,8 @@ class MARLHoverEnv(DirectMARLEnv):
         self._policy_drone_positions = self.drone_positions
         self._policy_drone_yaw = torch.zeros(self.num_envs, self._num_drones, device=self.device)
         self._rotor_permutation = torch.tensor(cfg.raptor_rotor_permutation, device=self.device)
-        # Rotation from the Falcon body frame into the virtual X-configuration frame RAPTOR
-        # was trained on. Identity when the airframe is already X.
+        # Rotation from the drone's body frame into the virtual X-configuration frame RAPTOR was trained on.
+        # Identity when the airframe is already X.
         theta = math.radians(cfg.raptor_yaw_offset_deg)
         self._raptor_frame_rotation = torch.tensor(
             [
@@ -153,62 +127,34 @@ class MARLHoverEnv(DirectMARLEnv):
             device=self.device,
         )
 
-        # motor model
+        # motor model, one per drone, with a time constant drawn per environment every episode
         self.motor_models = {}
-        if cfg.initial_rotor_speed is None:
-            # the Falcon's hover speeds, experimentally obtained
-            initial_rpms = [
-                torch.tensor([[1441.5819, 1351.1626, 1341.0111, 1428.5597]], device=self.device).repeat(self.num_envs, 1),
-                torch.tensor([[1377.9199, 1451.8428, 1408.9022, 1329.2014]], device=self.device).repeat(self.num_envs, 1),
-                torch.tensor([[1281.3964, 1293.0708, 1361.7539, 1347.2434]], device=self.device).repeat(self.num_envs, 1),
-            ]
-        else:
-            initial_rpms = [
-                torch.full((self.num_envs, 4), cfg.initial_rotor_speed, device=self.device)
-                for _ in range(self._num_drones)
-            ]
         for i in range(self._num_drones):
             self.motor_models[i] = RotorMotor(
                 self.num_envs,
-                initial_rpms[i],
+                torch.full((self.num_envs, 4), cfg.initial_rotor_speed, device=self.device),
                 thrust_coeff=cfg.motor_thrust_coeff,
                 torque_coeff=cfg.motor_torque_coeff,
                 tau_up=cfg.motor_time_constant,
                 tau_down=cfg.motor_time_constant,
                 directions=cfg.rotor_directions,
             )
+        self._motor_tau = torch.full((self.num_envs, 1), cfg.motor_time_constant, device=self.device)
+        for motor_model in self.motor_models.values():
+            motor_model.tau_up = motor_model.tau_down = self._motor_tau
         self._drag_coefficients = torch.tensor(cfg.linear_drag, device=self.device)
         self._drag_forces = torch.zeros(self.num_envs, self._num_drones, 3, device=self.device)
-        self._cable_length_joint_ids = None
-        if cfg.cable_length_joint_names is not None:
-            self._cable_length_joint_ids = self.robot.find_joints(cfg.cable_length_joint_names)[0]
-        self._cable_slide_joint_ids = None
-        if cfg.cable_slide_joint_names is not None:
-            self._cable_slide_joint_ids = self.robot.find_joints(cfg.cable_slide_joint_names)[0]
+
+        # cables
+        self._cable_slide_joint_ids = self.robot.find_joints(cfg.cable_slide_joint_names)[0]
         self._cable_slack_time = torch.zeros(self.num_envs, self._num_drones, device=self.device)
         self._cable_tension = torch.zeros(self.num_envs, self._num_drones, device=self.device)
         self.cable_slack = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.drone_overspeed = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._drone_speed = torch.zeros(self.num_envs, self._num_drones, device=self.device)
-        # each agent's observation frame can arrive late, by a number of policy steps fixed for the episode
-        self._frame_delays = None
-        if cfg.obs_delay_steps_range[1] > 0:
-            self._frame_delays = {
-                agent: DelayBuffer(cfg.obs_delay_steps_range[1], self.num_envs, device=self.device)
-                for agent in cfg.possible_agents
-            }
-        if cfg.motor_time_constant_range is not None:
-            self._motor_tau = torch.full((self.num_envs, 1), cfg.motor_time_constant, device=self.device)
-            for motor_model in self.motor_models.values():
-                motor_model.tau_up = motor_model.tau_down = self._motor_tau
         # Per-environment thrust scale, resampled on reset: a worn propeller, a sagging battery.
         self._thrust_scale = torch.ones(self.num_envs, self._num_drones, 1, device=self.device)
-        # What the policy sees of the payload can lag and carry noise; the critic sees the truth.
-        self._payload_obs_delay = None
-        if cfg.payload_obs_delay_steps > 0:
-            self._payload_obs_delay = DelayBuffer(cfg.payload_obs_delay_steps, self.num_envs, device=self.device)
-            self._payload_obs_delay.set_time_lag(cfg.payload_obs_delay_steps)
-        self.sampling_time = self.sim.get_physics_dt() * self.cfg.low_level_decimation
+        self.sampling_time = self.sim.get_physics_dt()
         # The payload's true pose for the flight stack, copied here each physics step: reading the simulator cannot
         # be part of a CUDA graph, so _raptor_core takes it from these fixed tensors (cfg.raptor_cuda_graph).
         self._payload_pos_in = torch.zeros(self.num_envs, 3, device=self.device)
@@ -216,7 +162,7 @@ class MARLHoverEnv(DirectMARLEnv):
         self._raptor_graph: CapturedStep | None = None
         self._raptor_eager_calls = 0
 
-        # load buffers
+        # the payload's true state
         self.load_position = torch.zeros(self.num_envs, 3, device=self.device)
         self.load_orientation = torch.zeros(self.num_envs, 4, device=self.device)
         self.load_orientation[:, 0] = 1.0
@@ -224,15 +170,11 @@ class MARLHoverEnv(DirectMARLEnv):
         self.load_vel = torch.zeros(self.num_envs, 3, device=self.device)
         self.load_ang_vel = torch.zeros(self.num_envs, 3, device=self.device)
 
-        # Goal terms
-        # # goal buffers
+        # the goal: the payload's commanded pose, and the errors to it
         self.pose_command_w = torch.zeros(self.num_envs, 7, device=self.device)
         self.pose_command_w[:, 3] = 1.0
-
         self.goal_pos_error = torch.zeros(self.num_envs, 3, device=self.device)
         self.difference_matrix = torch.zeros(self.num_envs, 3, 3, device=self.device)
-
-        self.goal_dist_counter = torch.zeros(self.num_envs, device=self.device)
 
         # reward logging
         self._episode_sums = {
@@ -248,7 +190,7 @@ class MARLHoverEnv(DirectMARLEnv):
             ]
         }
 
-        # # -- metrics
+        # metrics
         self.metrics = {}
         self.metrics["position_error"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["orientation_error"] = torch.zeros(self.num_envs, device=self.device)
@@ -270,14 +212,12 @@ class MARLHoverEnv(DirectMARLEnv):
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
         contact_sensors = ContactSensor(self.cfg.contact_forces)
-        # add ground plane
         spawn_ground_plane(prim_path="/World/ground", cfg=GroundPlaneCfg())
-        # clone and replicate (no need to filter for this environment)
-        self.scene.clone_environments(copy_from_source=False)  # TODO: not sure what this does
-        # add articulation to scene - we must register to scene to randomize with EventManager
+        # clone the source environment into all the others; nothing collides across environments
+        self.scene.clone_environments(copy_from_source=False)
+        # register the articulation with the scene, so the event manager can randomize it
         self.scene.articulations["robot"] = self.robot
         self.scene.sensors["contact_forces"] = contact_sensors
-        # add lights
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light_cfg.func("/World/Light", light_cfg)
 
@@ -288,31 +228,7 @@ class MARLHoverEnv(DirectMARLEnv):
             # terms used for smoothness reward, current and previously calculated actions
             self.prev_actions[agent][:] = self.actions[agent]
             self.actions[agent][:] = actions[agent]
-
-            # introduce delay in the setpoints
-            # actions[agent][:] = self.setpoint_delay_buffers[agent].compute(actions[agent])
-
-        if self._control_mode == "raptor":
-            self._update_setpoints(actions)
-            return
-
-        for drone, action in actions.items():
-
-            if self._control_mode == "geometric":
-                self._setpoints[drone]["pos"] = action[:, :3]
-                self._setpoints[drone]["lin_vel"] = action[:, 3:6]
-                self._setpoints[drone]["lin_acc"] = action[:, 6:9]
-                self._setpoints[drone]["jerk"] = action[:, 9:12]
-
-                # self._desired_position[:, i] = self.drone_setpoint[i]["pos"]
-
-            elif self._control_mode == "ACCBR":
-                self._setpoints[drone]["lin_acc"] = action[:, :3]
-                self._setpoints[drone]["body_rates"] = torch.cat((action[:, 3:], self._constant_yaw), dim=-1)
-
-            self._setpoints[drone]["yaw"] = self._constant_yaw
-            self._setpoints[drone]["yaw_rate"] = self._constant_yaw
-            self._setpoints[drone]["yaw_acc"] = self._constant_yaw
+        self._update_setpoints(actions)
 
     # the setpoint state under the names it has always had
     @property
@@ -348,89 +264,7 @@ class MARLHoverEnv(DirectMARLEnv):
             self.stack.command(self.setpoint.position, self.setpoint.velocity, self.setpoint.yaw)
 
     def _apply_action(self) -> None:
-        if self._ll_counter % self.cfg.low_level_decimation == 0:
-            if self._control_mode == "raptor":
-                self._compute_raptor_thrusts()
-                self._ll_counter = 0
-                self._apply_rotor_wrench()
-                self._ll_counter += 1
-                return
-
-            all_thrusts = []
-            all_moments = []
-
-            drone_positions = self.robot.data.body_com_state_w[
-                :, self._falcon_idx, :3
-            ] - self.scene.env_origins.unsqueeze(1)
-            drone_orientations = self.robot.data.body_com_state_w[:, self._falcon_idx, 3:7]
-            drone_linear_velocities = self.robot.data.body_com_state_w[:, self._falcon_idx, 7:10]
-            drone_angular_velocities = self.robot.data.body_com_state_w[:, self._falcon_idx, 10:13]
-            drone_linear_accelerations = self.robot.data.body_acc_w[:, self._falcon_idx, :3]
-            drone_angular_accelerations = self.robot.data.body_acc_w[:, self._falcon_idx, 3:6]
-
-            self.drone_positions[:] = drone_positions  # + torch.randn_like(drone_positions) * self.position_noise_std
-            self.drone_orientations[:] = (
-                drone_orientations  # + torch.randn_like(drone_orientations) * self.orientation_noise_std
-            )
-            self.drone_linear_velocities[:] = (
-                drone_linear_velocities  # + torch.randn_like(drone_linear_velocities) * self.linear_velocity_noise_std
-            )
-            self.drone_angular_velocities[:] = (
-                drone_angular_velocities  # + torch.randn_like(drone_angular_velocities) * self.angular_velocity_noise_std
-            )
-            self.drone_linear_accelerations[:] = (
-                drone_linear_accelerations  # + torch.randn_like(drone_linear_accelerations) * self.linear_acceleration_noise_std
-            )
-            self.drone_angular_accelerations[:] = (
-                drone_angular_accelerations  # + torch.randn_like(drone_angular_accelerations) * self.angular_acceleration_noise_std
-            )
-
-            for i in range(self._num_drones):
-                drone_states: dict = {}  # dict of tensors
-                drone_states["pos"] = self.drone_positions[:, i]
-                drone_states["quat"] = self.drone_orientations[:, i]
-                drone_states["lin_vel"] = self.drone_linear_velocities[:, i]
-                drone_states["ang_vel"] = self.drone_angular_velocities[:, i]
-                drone_states["lin_acc"] = self.drone_linear_accelerations[:, i]
-                drone_states["ang_acc"] = self.drone_angular_accelerations[:, i]
-                # calculate current jerk
-                self._drone_jerk[:, i] = (drone_states["lin_acc"] - self._drone_prev_acc[:, i]) / (self.step_dt)
-                drone_states["jerk"] = self._drone_jerk[:, i]
-                self._drone_prev_acc[:, i] = drone_states["lin_acc"]
-
-                alpha_cmd, acc_load, acc_cmd, q_cmd = self.geo_controllers[i].getCommand(
-                    drone_states, self._forces[:, i * 4 : i * 4 + 4], self._setpoints[f"falcon{i+1}"]
-                )
-
-                # alpha_cmd, acc_load, acc_cmd, q_cmd, target_rpm = self.geo_controllers[i].getCommand(
-                #     drone_states, self._forces[:, i * 4 : i * 4 + 4], self._setpoints[f"falcon{i+1}"]
-                # )
-
-                target_rpm = self._indi_controllers[i].getCommand(
-                    drone_states, self._forces[:, i * 4 : i * 4 + 4], alpha_cmd, acc_cmd, acc_load
-                )
-
-                # target_rpm = self._indi_controllers[i].getCommand(
-                #     drone_states, self._forces[:, i * 4 : i * 4 + 4], self._setpoints[f"falcon{i+1}"])
-
-                # if self.cfg.debug_vis:
-                #     self.drone_positions_debug[:, i] = drone_states["pos"] + self._env.scene.env_origins
-                #     if self._control_mode == "geometric":
-                #         self.drone_goals_debug[:, i] = self.drone_setpoint[i]["pos"] + self._env.scene.env_origins
-                #     self.des_acc_debug[:, i] = acc_cmd
-                #     self.des_ori_debug[:, i] = q_cmd
-
-                thrusts, moments = self.motor_models[i].get_motor_thrusts_moments(target_rpm, self.sampling_time)
-                all_thrusts.append(thrusts)
-                all_moments.append(moments)
-
-            forces = torch.cat(all_thrusts, dim=-1)
-            torques = torch.cat(all_moments, dim=-1)
-            self._forces[..., 2] = forces
-            self._moments[..., 2] = torques.view(self.num_envs, self._num_drones, 4).sum(-1)
-            self._ll_counter = 0
-        self._ll_counter += 1
-
+        self._compute_raptor_thrusts()
         self._apply_rotor_wrench()
 
     def _compute_raptor_thrusts(self) -> None:
@@ -482,8 +316,7 @@ class MARLHoverEnv(DirectMARLEnv):
         graph. Mirrors the observation assembly the flight controller performs in ``mc_raptor.cpp:344``. The sign
         flips there are PX4's NED/FRD -> FLU conversion and are deliberately absent here: Isaac is already FLU.
         """
-        # The simulator reports angular velocity in the world frame; RAPTOR expects it in the body frame, as the
-        # INDI controller also assumes (indi.py:101).
+        # The simulator reports angular velocity in the world frame; RAPTOR expects it in the body frame.
         angular_velocity_body = quat_apply_inverse(self.drone_orientations, self.drone_angular_velocities)
 
         if self.stack is None:
@@ -526,11 +359,8 @@ class MARLHoverEnv(DirectMARLEnv):
             angular_velocity_body,
             self.raptor.previous_action,
         )
-        if self.cfg.raptor_native_every is None:
-            action = self.raptor(observation)
-        else:
-            # the executor supplies the previous-action input itself
-            action = self.raptor.step_px4(observation[..., : -self.raptor.ACTION_DIM], self.cfg.raptor_native_every)
+        # the executor supplies the previous-action input itself
+        action = self.raptor.step_px4(observation[..., : -self.raptor.ACTION_DIM], self.cfg.raptor_native_every)
 
         # RAPTOR emits [front-right, back-right, back-left, front-left]; reorder into the
         # order the rotor bodies were found in before handing over to the motor model.
@@ -568,19 +398,17 @@ class MARLHoverEnv(DirectMARLEnv):
 
     def _apply_rotor_wrench(self) -> None:
         """Push the current rotor forces and reaction torques into the articulation."""
-        # apply torques induced by rotors to each body
+        # drag and the rotors' reaction torques on each drone body
         self.robot.set_external_force_and_torque(self._drag_forces, self._moments, body_ids=self._falcon_idx)
-        # apply forces to each rotor
+        # thrust on each rotor
         self.robot.set_external_force_and_torque(self._forces, torch.zeros_like(self._forces), body_ids=self._falcon_rotor_idx)
 
     def _get_observations(self) -> dict[str, torch.Tensor]:
+        """Each agent's own view: the payload, its own drone, the goal error; `history_len` frames of it.
 
-        # local observations include:
-        # load state
-        # ego-drone drone
-        # other-drone_states
-        # goal terms
-
+        Without a flight stack every agent is given the true state. With one, each agent is given what has reached its
+        companion computer: its drone's odometry over DDS and the payload's pose over its own Wi-Fi link.
+        """
         self.load_position[:] = (
             self.robot.data.body_com_state_w[:, self._payload_idx, :3].squeeze(1) - self.scene.env_origins
         )
@@ -597,95 +425,12 @@ class MARLHoverEnv(DirectMARLEnv):
         goal_load_matrix = matrix_from_quat(self.pose_command_w[:, 3:7])
         self.difference_matrix[:] = torch.matmul(goal_load_matrix, self.current_load_matrix.transpose(1, 2))
 
-        # action_histories = []
-        # for agent in self.cfg.possible_agents:
-        #     if self.setpoint_delay_buffers[agent]._circular_buffer._buffer is None:
-        #         action_history = self.actions[agent].unsqueeze(1).repeat(1, self.cfg.max_delay + 1, 1)
-        #         action_histories.append(action_history)
-        #     else:
-        #         action_histories.append(self.setpoint_delay_buffers[agent]._circular_buffer.buffer)
-        # self.all_action_histories = torch.cat(action_histories, dim=-1)
-
-        if self.cfg.partial_obs:
-            return self._partial_observations(goal_load_matrix)
-        else:
-            obs_falcon1 = torch.cat(
-                (
-                    self.load_position,
-                    self.current_load_matrix.view(self.num_envs, -1),
-                    self.load_vel,
-                    self.load_ang_vel,
-                    # drone terms
-                    torch.tensor([[1, 0, 0]] * self.num_envs, device=self.device),  # one-hot encoding
-                    self.drone_positions.view(self.num_envs, -1),
-                    self.drone_rot_matrices.view(self.num_envs, -1),
-                    self.drone_linear_velocities.view(self.num_envs, -1),
-                    self.drone_angular_velocities.view(self.num_envs, -1),
-                    self.goal_pos_error,
-                    self.difference_matrix.view(self.num_envs, -1),
-                    # self.all_action_histories.reshape(self.num_envs, -1),
-                ),
-                dim=-1,
-            )
-
-            obs_falcon2 = torch.cat(
-                (
-                    self.load_position,
-                    self.current_load_matrix.view(self.num_envs, -1),
-                    self.load_vel,
-                    self.load_ang_vel,
-                    # drone terms
-                    torch.tensor([[0, 1, 0]] * self.num_envs, device=self.device),  # one-hot encoding
-                    self.drone_positions.view(self.num_envs, -1),
-                    self.drone_rot_matrices.view(self.num_envs, -1),
-                    self.drone_linear_velocities.view(self.num_envs, -1),
-                    self.drone_angular_velocities.view(self.num_envs, -1),
-                    self.goal_pos_error,
-                    self.difference_matrix.view(self.num_envs, -1),
-                    # self.all_action_histories.reshape(self.num_envs, -1),
-                ),
-                dim=-1,
-            )
-
-            obs_falcon3 = torch.cat(
-                (
-                    self.load_position,
-                    self.current_load_matrix.view(self.num_envs, -1),
-                    self.load_vel,
-                    self.load_ang_vel,
-                    # drone terms
-                    torch.tensor([[0, 0, 1]] * self.num_envs, device=self.device),  # one-hot encoding
-                    self.drone_positions.view(self.num_envs, -1),
-                    self.drone_rot_matrices.view(self.num_envs, -1),
-                    self.drone_linear_velocities.view(self.num_envs, -1),
-                    self.drone_angular_velocities.view(self.num_envs, -1),
-                    self.goal_pos_error,
-                    self.difference_matrix.view(self.num_envs, -1),
-                    # self.all_action_histories.reshape(self.num_envs, -1),
-                ),
-                dim=-1,
-            )
-
-        observations = {
-            "falcon1": obs_falcon1,
-            "falcon2": obs_falcon2,
-            "falcon3": obs_falcon3,
-        }
-        return observations
-
-    def _partial_observations(self, goal_load_matrix: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Each agent's own view: the payload, its own drone, the goal error; `history_len` frames of it.
-
-        Without a flight stack every agent is given the same payload pose and the true state (with whatever noise
-        and delay the task configures). With one, each agent is given what has reached its companion computer: its
-        drone's odometry over DDS and the payload's pose over its own Wi-Fi link.
-        """
         if self.stack is None:
-            load_position, load_matrix, goal_pos_error, difference_matrix = self._payload_observation(goal_load_matrix)
-            drone_positions, drone_rot_matrices, drone_linear_velocities, drone_angular_velocities = (
-                self._drone_observation()
-            )
-            payload = [(load_position, load_matrix, goal_pos_error, difference_matrix)] * self._num_drones
+            drone_positions, drone_rot_matrices = self.drone_positions, self.drone_rot_matrices
+            drone_linear_velocities, drone_angular_velocities = self.drone_linear_velocities, self.drone_angular_velocities
+            payload = [
+                (self.load_position, self.current_load_matrix, self.goal_pos_error, self.difference_matrix)
+            ] * self._num_drones
         else:
             if self._stack_reset_pending.any():
                 self._reset_stack(self._stack_reset_pending.nonzero(as_tuple=False).squeeze(-1))
@@ -717,8 +462,6 @@ class MARLHoverEnv(DirectMARLEnv):
                 goal_pos_error_i,
                 difference_matrix_i,
             )
-            if self._frame_delays is not None:
-                frame = self._frame_delays[agent].compute(frame)
             self._observation_buffers[agent].append(frame)
             observations[agent] = self._observation_buffers[agent].buffer.reshape(self.num_envs, -1)
         return observations
@@ -737,52 +480,8 @@ class MARLHoverEnv(DirectMARLEnv):
         )
         self._stack_reset_pending[env_ids] = False
 
-    def _drone_observation(self):
-        """Each drone's state as its own policy sees it: the estimator's output, so with noise."""
-        cfg = self.cfg
-        position, rotation = self.drone_positions, self.drone_rot_matrices
-        lin_vel, ang_vel = self.drone_linear_velocities, self.drone_angular_velocities
-        if cfg.drone_pos_noise_std > 0.0:
-            position = position + torch.randn_like(position) * cfg.drone_pos_noise_std
-        if cfg.drone_rot_noise_std > 0.0:
-            axis = torch.nn.functional.normalize(torch.randn_like(position), dim=-1).view(-1, 3)
-            angle = torch.randn(axis.shape[0], device=self.device) * cfg.drone_rot_noise_std
-            noisy = quat_mul(quat_from_angle_axis(angle, axis), self.drone_orientations.view(-1, 4))
-            rotation = matrix_from_quat(noisy).view(self.num_envs, self._num_drones, 3, 3)
-        if cfg.drone_lin_vel_noise_std > 0.0:
-            lin_vel = lin_vel + torch.randn_like(lin_vel) * cfg.drone_lin_vel_noise_std
-        if cfg.drone_ang_vel_noise_std > 0.0:
-            ang_vel = ang_vel + torch.randn_like(ang_vel) * cfg.drone_ang_vel_noise_std
-        return position, rotation, lin_vel, ang_vel
-
-    def _payload_observation(self, goal_load_matrix: torch.Tensor):
-        """The payload pose as the policy sees it, and the goal errors computed from it.
-
-        On the aircraft the payload pose is an estimate that reaches each drone over a radio link, so
-        it can be delayed by ``payload_obs_delay_steps`` policy steps and carry noise. With both off
-        this returns the true values.
-        """
-        cfg = self.cfg
-        if self._payload_obs_delay is None and cfg.payload_pos_noise_std == 0.0 and cfg.payload_rot_noise_std == 0.0:
-            return self.load_position, self.current_load_matrix, self.goal_pos_error, self.difference_matrix
-
-        pose = torch.cat((self.load_position, self.load_orientation), dim=-1)
-        if self._payload_obs_delay is not None:
-            pose = self._payload_obs_delay.compute(pose)
-        position, orientation = pose[:, :3], pose[:, 3:7]
-        if cfg.payload_pos_noise_std > 0.0:
-            position = position + torch.randn_like(position) * cfg.payload_pos_noise_std
-        if cfg.payload_rot_noise_std > 0.0:
-            # a small rotation about a random axis
-            axis = torch.nn.functional.normalize(torch.randn_like(position), dim=-1)
-            angle = torch.randn(self.num_envs, device=self.device) * cfg.payload_rot_noise_std
-            orientation = quat_mul(quat_from_angle_axis(angle, axis), orientation)
-        load_matrix = matrix_from_quat(orientation)
-        goal_pos_error = self.pose_command_w[:, :3] - position
-        difference_matrix = torch.matmul(goal_load_matrix, load_matrix.transpose(1, 2))
-        return position, load_matrix, goal_pos_error, difference_matrix
-
     def _get_states(self) -> torch.Tensor:
+        """The critic's view: the true state of the payload and every drone, and the goal error."""
         states = torch.cat(
             (
                 # load terms
@@ -798,7 +497,6 @@ class MARLHoverEnv(DirectMARLEnv):
                 # goal terms
                 self.goal_pos_error,
                 self.difference_matrix.view(self.num_envs, -1),
-                # self.all_action_histories.reshape(self.num_envs, -1),
             ),
             dim=-1,
         )
@@ -838,12 +536,12 @@ class MARLHoverEnv(DirectMARLEnv):
 
         # cables pulling less than the reference tension
         reward_slack = torch.zeros_like(reward_position)
-        if self._cable_slide_joint_ids is not None and self.cfg.slack_penalty_weight > 0.0:
+        if self.cfg.slack_penalty_weight > 0.0:
             low_tension = (1.0 - self._cable_tension / self.cfg.cable_tension_ref).clamp(0.0, 1.0)
             reward_slack = -self.cfg.slack_penalty_weight * low_tension.mean(dim=-1) * self.step_dt
 
         # drones flying faster than the soft speed limit
-        if self.cfg.drone_speed_limit is not None and self.cfg.drone_speed_penalty_weight > 0.0:
+        if self.cfg.drone_speed_penalty_weight > 0.0:
             span = max(self.cfg.drone_speed_limit - self.cfg.drone_speed_soft_limit, 1e-6)
             over = ((self._drone_speed - self.cfg.drone_speed_soft_limit) / span).clamp(0.0, 1.0)
             reward_slack = reward_slack - self.cfg.drone_speed_penalty_weight * over.mean(dim=-1) * self.step_dt
@@ -935,13 +633,8 @@ class MARLHoverEnv(DirectMARLEnv):
             self.cfg.cable_collision_threshold, self.cfg.cable_collision_num_points
         )
 
-        # drones colliding
-        rpos = get_drone_rpos(self.drone_positions)
-        pdist = get_drone_pdist(rpos)
-        separation = (
-            pdist.min(dim=-1).values.min(dim=-1).values
-        )  # get the smallest distance between drones in the swarm
-        self.drone_collision = separation < self.cfg.drone_collision_threshold
+        # drones colliding: the smallest distance between two drones of the team
+        self.drone_collision = min_separation(self.drone_positions) < self.cfg.drone_collision_threshold
 
         # bounding box
         self.body_pos_outside = (self.drone_positions.abs() > self.cfg.bounding_box_threshold).any(dim=-1).any(dim=-1)
@@ -950,23 +643,20 @@ class MARLHoverEnv(DirectMARLEnv):
         self._update_metrics()
 
         # A cable that stays slack: the payload is not being carried. A brief dip during a fast move is fine.
-        if self._cable_slide_joint_ids is not None:
-            shortfall = -self.robot.data.joint_pos[:, self._cable_slide_joint_ids]
-            slack = shortfall > self.cfg.cable_slack_tolerance
-            self._cable_slack_time = torch.where(slack, self._cable_slack_time + self.step_dt, 0.0)
-            self.cable_slack = (self._cable_slack_time > self.cfg.cable_slack_time).any(dim=-1)
-            # The slide joint only pushes back on its limit, so its reaction along the cable is the tension.
-            wrench = self.robot.data.body_incoming_joint_wrench_b[:, self._rope_top_idx]
-            self._cable_tension = wrench[..., 2].abs()
+        shortfall = -self.robot.data.joint_pos[:, self._cable_slide_joint_ids]
+        slack = shortfall > self.cfg.cable_slack_tolerance
+        self._cable_slack_time = torch.where(slack, self._cable_slack_time + self.step_dt, 0.0)
+        self.cable_slack = (self._cable_slack_time > self.cfg.cable_slack_time).any(dim=-1)
+        # The slide joint only pushes back on its limit, so its reaction along the cable is the tension.
+        wrench = self.robot.data.body_incoming_joint_wrench_b[:, self._rope_top_idx]
+        self._cable_tension = wrench[..., 2].abs()
 
         drone_speed = self.robot.data.body_com_state_w[:, self._falcon_idx, 7:10].norm(dim=-1)
         self._drone_speed = drone_speed
-        if self.cfg.drone_speed_limit is not None:
-            self.drone_overspeed = (drone_speed > self.cfg.drone_speed_limit).any(dim=-1)
+        self.drone_overspeed = (drone_speed > self.cfg.drone_speed_limit).any(dim=-1)
 
-        if self.cfg.max_body_speed is not None:
-            speed = self.robot.data.body_com_state_w[..., 7:10].norm(dim=-1).max(dim=-1).values
-            self.body_pos_outside = self.body_pos_outside | ~(speed < self.cfg.max_body_speed)  # also catches NaN
+        speed = self.robot.data.body_com_state_w[..., 7:10].norm(dim=-1).max(dim=-1).values
+        self.body_pos_outside = self.body_pos_outside | ~(speed < self.cfg.max_body_speed)  # also catches NaN
 
         # reset when episode ends
         terminations = (
@@ -983,10 +673,8 @@ class MARLHoverEnv(DirectMARLEnv):
         )
         self.time_out = self.episode_length_buf >= self.max_episode_length - 1
 
-        timed_outs = self.time_out
-
         terminated = {agent: terminations for agent in self.cfg.possible_agents}
-        time_outs = {agent: timed_outs for agent in self.cfg.possible_agents}
+        time_outs = {agent: self.time_out for agent in self.cfg.possible_agents}
 
         return terminated, time_outs
 
@@ -1011,73 +699,46 @@ class MARLHoverEnv(DirectMARLEnv):
         super()._reset_idx(env_ids)
         self._reset_target_pose(env_ids)
 
-        if self._cable_length_joint_ids is not None:
-            low, high = self.cfg.cable_length_offset_range
-            offsets = sample_uniform(
-                low, high, (len(env_ids), len(self._cable_length_joint_ids)), device=self.device
-            )
-            self.robot.write_joint_state_to_sim(
-                offsets, torch.zeros_like(offsets), joint_ids=self._cable_length_joint_ids, env_ids=env_ids
-            )
-            self.robot.set_joint_position_target(offsets, joint_ids=self._cable_length_joint_ids, env_ids=env_ids)
+        # Defer seeding the setpoint and starting the flight stack until the spawn pose has been read back, and clear
+        # RAPTOR's recurrent state: the GRU carries RAPTOR's online estimate of the vehicle it is flying, which is
+        # stale for a drone that just teleported.
+        self._stack_reset_pending[env_ids] = True
+        self.raptor.reset_px4(env_ids)
 
-        if self._control_mode == "raptor":
-            # Defer seeding the setpoint until the spawn pose has been read back, and clear
-            # the policy's recurrent state: the GRU carries RAPTOR's online estimate of the
-            # vehicle it is flying, which is stale for a drone that just teleported.
-            self._stack_reset_pending[env_ids] = True
-            if self.cfg.raptor_native_every is None:
-                self.raptor.reset(env_ids)
-            else:
-                self.raptor.reset_px4(env_ids)
-
-            steps = self.setpoint.steps[env_ids].clamp(min=1.0)
-            self.extras.setdefault("log", dict())["Metrics/setpoint/leash_active_fraction"] = (
-                self.setpoint.leash_active_steps[env_ids] / steps
-            ).mean()
-            self.extras["log"]["Metrics/setpoint/tracking_error"] = (
-                (self.sp_pos[env_ids] - self.drone_positions[env_ids]).norm(dim=-1).mean()
-            )
-            # Defer seeding the setpoint until the spawn pose has been read back.
-            self.setpoint.reset(env_ids)
-            # Rotor speeds persist through the first-order lag, so they have to come back to
-            # the spawn value too -- otherwise the policy starts from a reset history against
-            # motors still spinning at whatever the previous episode ended on.
-            for motor_model in self.motor_models.values():
-                motor_model.reset(env_ids)
-            if self.cfg.motor_time_constant_range is not None:
-                low, high = self.cfg.motor_time_constant_range
-                self._motor_tau[env_ids] = sample_uniform(low, high, (len(env_ids), 1), device=self.device)
-            low, high = self.cfg.thrust_scale_range
-            self._thrust_scale[env_ids] = sample_uniform(
-                low, high, (len(env_ids), self._num_drones, 1), device=self.device
-            )
+        steps = self.setpoint.steps[env_ids].clamp(min=1.0)
+        self.extras.setdefault("log", dict())["Metrics/setpoint/leash_active_fraction"] = (
+            self.setpoint.leash_active_steps[env_ids] / steps
+        ).mean()
+        self.extras["log"]["Metrics/setpoint/tracking_error"] = (
+            (self.sp_pos[env_ids] - self.drone_positions[env_ids]).norm(dim=-1).mean()
+        )
+        self.setpoint.reset(env_ids)
+        # Rotor speeds persist through the first-order lag, so they have to come back to the spawn value too:
+        # otherwise the policy starts from a reset history against motors still spinning at whatever the previous
+        # episode ended on.
+        for motor_model in self.motor_models.values():
+            motor_model.reset(env_ids)
+        low, high = self.cfg.motor_time_constant_range
+        self._motor_tau[env_ids] = sample_uniform(low, high, (len(env_ids), 1), device=self.device)
+        low, high = self.cfg.thrust_scale_range
+        self._thrust_scale[env_ids] = sample_uniform(
+            low, high, (len(env_ids), self._num_drones, 1), device=self.device
+        )
 
         for agent in self.cfg.possible_agents:
-            # self.setpoint_delay_buffers[agent].reset(env_ids)
             self._observation_buffers[agent].reset(env_ids)
-        if self._payload_obs_delay is not None:
-            self._payload_obs_delay.reset(env_ids)
-        if self._frame_delays is not None:
-            low, high = self.cfg.obs_delay_steps_range
-            lags = torch.randint(low, high + 1, (len(env_ids),), device=self.device, dtype=torch.int)
-            for delay in self._frame_delays.values():
-                delay.reset(env_ids)
-                delay.set_time_lag(lags, env_ids)
         self._cable_slack_time[env_ids] = 0.0
 
         # log reward components
         if "log" not in self.extras:
             self.extras["log"] = dict()
-        if self.cfg.drone_speed_limit is not None:
-            self.extras["log"]["Episode_Termination/drone_overspeed"] = torch.count_nonzero(
-                self.drone_overspeed[env_ids]
-            ).item()
-            self.extras["log"]["Metrics/drone_speed_max"] = self._drone_speed.max(dim=-1).values.mean()
-        if self._cable_slide_joint_ids is not None:
-            self.extras["log"]["Episode_Termination/cable_slack"] = torch.count_nonzero(self.cable_slack[env_ids]).item()
-            self.extras["log"]["Metrics/cable/tension_mean"] = self._cable_tension.mean()
-            self.extras["log"]["Metrics/cable/tension_min"] = self._cable_tension.min(dim=-1).values.mean()
+        self.extras["log"]["Episode_Termination/drone_overspeed"] = torch.count_nonzero(
+            self.drone_overspeed[env_ids]
+        ).item()
+        self.extras["log"]["Metrics/drone_speed_max"] = self._drone_speed.max(dim=-1).values.mean()
+        self.extras["log"]["Episode_Termination/cable_slack"] = torch.count_nonzero(self.cable_slack[env_ids]).item()
+        self.extras["log"]["Metrics/cable/tension_mean"] = self._cable_tension.mean()
+        self.extras["log"]["Metrics/cable/tension_min"] = self._cable_tension.min(dim=-1).values.mean()
         self.extras["log"]["Episode_Termination/angle_drones_cable"] = torch.count_nonzero(
             self.angle_limit_drone[env_ids]
         ).item()
@@ -1120,16 +781,6 @@ class MARLHoverEnv(DirectMARLEnv):
 
         # the joint-state write above marked the centre-of-mass offsets stale
         self._keep_com_offsets_cached()
-
-        # if self.common_step_counter > self.cfg.range_curriculum_steps:
-        #     self.cfg.goal_range ={
-        #     "pos_x": (-2.0, 2.0),
-        #     "pos_y": (-2.0, 2.0),
-        #     "pos_z": (0.5, 2.5),
-        #     "roll": (-math.pi/4, math.pi/4),
-        #     "pitch": (-math.pi/4, math.pi/4),
-        #     "yaw": (-math.pi, math.pi),
-        # }
 
     def _reset_target_pose(self, env_ids):
         # reset goal rotation
@@ -1218,9 +869,8 @@ class MARLHoverEnv(DirectMARLEnv):
         return is_cable_collision
 
     def _downwash_reward(self):
-        # The matrices are built from the quaternions here, not read from current_load_matrix / drone_rot_matrices:
-        # at reward time _get_dones has refreshed load_orientation but not current_load_matrix, and the geometric /
-        # ACCBR path of _apply_action refreshes drone_orientations but not drone_rot_matrices.
+        # The matrices are built from the quaternions here, not read from current_load_matrix / drone_rot_matrices: at
+        # reward time _get_dones has refreshed load_orientation but not current_load_matrix.
         # eps: this reward used to take the plane normal as cross(R [0.275, 0, 0], R [0, 0.275, 0]), 0.275^2 times
         # the unit normal downwash_reward uses, so its 1e-6 guard is 1e-6 / 0.275^2 against the unit normal.
         return downwash_reward(
@@ -1258,18 +908,9 @@ class MARLHoverEnv(DirectMARLEnv):
         self.body_pose_visualizer.visualize(self.load_position + self.scene.env_origins, self.load_orientation)
 
 
-@torch.jit.script
-def scale(x, lower, upper):
-    return 0.5 * (x + 1.0) * (upper - lower) + lower
-
-
-@torch.jit.script
-def unscale(x, lower, upper):
-    return (2.0 * x - upper - lower) / (upper - lower)
-
-
-@torch.jit.script
-def randomize_rotation(rand0, rand1, x_unit_tensor, y_unit_tensor):
-    return quat_mul(
-        quat_from_angle_axis(rand0 * np.pi, x_unit_tensor), quat_from_angle_axis(rand1 * np.pi, y_unit_tensor)
-    )
+def min_separation(positions: torch.Tensor) -> torch.Tensor:
+    """The smallest distance between two drones of the team in each environment: positions (envs, drones, 3)."""
+    n = positions.shape[1]
+    distances = (positions.unsqueeze(2) - positions.unsqueeze(1)).norm(dim=-1)  # (envs, drones, drones)
+    off_diagonal = ~torch.eye(n, dtype=torch.bool, device=positions.device)
+    return distances[:, off_diagonal].min(dim=-1).values

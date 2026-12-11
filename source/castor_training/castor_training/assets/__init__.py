@@ -1,7 +1,2 @@
-from .falcon import *
-from .flycart import *
-from .flycrane_rod import *
-from .flyhex import *
-from .flypent import *
-from .flycastor import *
+"""The rig the task flies: S500 quadrotors carrying a payload on cables, as one articulation."""
 from .flycastor_s500 import *
