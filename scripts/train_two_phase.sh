@@ -11,6 +11,8 @@
 # tmux windows):
 #   NAME=s500_px4_v3b SKRL_PATH=~/skrl scripts/train_two_phase.sh agent.models.policy.max_log_std=0.5
 #   tmux attach -t train          (Ctrl-b then d to detach, Ctrl-b then n for the next window)
+# Without tmux (the simulation container has none), run the phases directly and the watcher beside them:
+#   PYTHON=/isaac-sim/python.sh NAME=v02_a SETUP=s500-rigv02-3x3m scripts/train_two_phase.sh --phases <overrides>
 #
 # Arguments: Hydra overrides for train.py, used in both phases. agent.models.policy.max_log_std=0.5, for one: with the
 # yaml's max_log_std 0, equal to its initial_log_std, entropy_loss_scale 0.01 pushed log_std past the bound in the
@@ -22,6 +24,9 @@
 #   SEED       42
 #   SKRL_PATH  checkout of the skrl fork the agent yamls need (see the README)
 #   CONDA_ENV  conda env to activate in the tmux windows (default: the active one)
+#   SETUP      castor-main setup to train (train.py --setup): its rig and runner thresholds; default none (the task's)
+#   MINI_BATCHES  4. An 8 GB GPU needs 16 at 2048 envs (a 2-iteration test of the simpler S500 task peaked at 5.8 GB)
+#   PYTHON     the Isaac Lab Python for train.py and the watcher (default python; container: /isaac-sim/python.sh)
 # Logs, in logs/skrl/mappo_castor_s500_px4_hover: two_phase_<start>.log (this script), train_<start>_p1.log and
 # train_<start>_p2.log (train.py); the watcher's in logs/skrl/watch.log.
 set -u
@@ -30,7 +35,7 @@ NUM_ENVS=${NUM_ENVS:-2048}
 SEED=${SEED:-42}
 export TASK=Castor-S500-PX4-Hover-v0
 export EXPERIMENT_DIR=mappo_castor_s500_px4_hover  # the agent yaml's agent.experiment.directory
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."  # the castor-training checkout
 
 if [ "${1:-}" != "--phases" ]; then
   # start the tmux session: the phases in window "phases", the watcher in window "watch"
@@ -45,14 +50,15 @@ if [ "${1:-}" != "--phases" ]; then
     setup="source $(printf %q "${CONDA_EXE%/bin/conda}/etc/profile.d/conda.sh") && conda activate $(printf %q "$CONDA_ENV") && "
   fi
   vars="NAME=$(printf %q "$NAME") NUM_ENVS=$(printf %q "$NUM_ENVS") SEED=$(printf %q "$SEED")"
-  vars+=" SKRL_PATH=$(printf %q "${SKRL_PATH:-}") START=$start"
+  vars+=" SKRL_PATH=$(printf %q "${SKRL_PATH:-}") START=$start SETUP=$(printf %q "${SETUP:-}")"
+  vars+=" MINI_BATCHES=$(printf %q "${MINI_BATCHES:-4}") PYTHON=$(printf %q "${PYTHON:-python}")"
   overrides=""
   [ $# -gt 0 ] && overrides=" $(printf '%q ' "$@")"
   tmux new-session -d -s train -n phases -c "$PWD"
   tmux send-keys -t train:phases "${setup}${vars} scripts/train_two_phase.sh --phases${overrides}" Enter
   tmux new-window -d -t train -n watch -c "$PWD"
   tmux send-keys -t train:watch \
-    "${setup}python scripts/tools/watch_std.py --since $start --phases $(printf %q "${NAME}_p1") $(printf %q "${NAME}_p2")" Enter
+    "${setup}$(printf %q "${PYTHON:-python}") scripts/tools/watch_std.py --since $start --phases $(printf %q "${NAME}_p1") $(printf %q "${NAME}_p2")" Enter
   echo "started tmux session \"train\" at $start (tmux attach -t train)"
   exit 0
 fi
@@ -62,13 +68,13 @@ START=${START:-$(date +%Y-%m-%d_%H-%M-%S)}
 ROOT=logs/skrl/$EXPERIMENT_DIR
 mkdir -p "$ROOT"
 exec > >(tee -a "$ROOT/two_phase_$START.log") 2>&1
-export NUM_ENVS SEED
-OVERRIDES=(agent.agent.mini_batches=4 agent.agent.entropy_loss_scale=0.01 "$@")
+export NUM_ENVS SEED PYTHON=${PYTHON:-python}
+OVERRIDES=(agent.agent.mini_batches="${MINI_BATCHES:-4}" agent.agent.entropy_loss_scale=0.01 ${SETUP:+--setup "$SETUP"} "$@")
 # run directories newer than this marker are the ones this script started
 marker=$(mktemp)
 trap 'rm -f "$marker"' EXIT
 
-echo "[two-phase] start $(date) commit $(git rev-parse --short HEAD) name $NAME num_envs $NUM_ENVS seed $SEED" \
+echo "[two-phase] start $(date) commit $(git -c safe.directory="$PWD" rev-parse --short HEAD) name $NAME num_envs $NUM_ENVS seed $SEED" \
   "skrl ${SKRL_PATH:-(not set)} overrides ${OVERRIDES[*]}"
 echo "[two-phase] phase 1: 586 iterations, hold_still_weight 0.0; log $ROOT/train_${START}_p1.log"
 ITERATIONS=586 LOG=$ROOT/train_${START}_p1.log scripts/train_resumable.sh "${OVERRIDES[@]}" \

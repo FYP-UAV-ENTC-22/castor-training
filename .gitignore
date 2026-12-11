@@ -1,7 +1,6 @@
-# The USD the URDF converter caches on first use
-source/castor_training/castor_training/assets/data/AMR/flycastor_s500/
-source/castor_training/castor_training/assets/data/AMR/flycastor/
-# Runs
+# The USD the URDF converter caches on first use, next to each rig's URDF
+source/castor_training/castor_training/assets/data/legacy_rig/usd/
+# Runs, and the rigs castor_assets generates for them
 logs/
 outputs/
 __pycache__/

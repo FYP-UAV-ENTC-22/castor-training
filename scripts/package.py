@@ -10,12 +10,16 @@ setups/<setup>/policies/<id>/ (id: --id, else the run's folder name) it writes:
 * one ONNX file per drone (the actor and its input scaler), checked against PyTorch with ONNX Runtime: the export
   stops if any output differs by more than 1e-4, or if ONNX Runtime is missing;
 * their test vectors (`*_test.npz`, for castor-main's check_model.py);
-* model.yaml: what castor_policy needs (castor_common/models.py), read from the run's saved config and the task's rig
-  file, plus where it came from: the setup and the sha256 of its setup.yaml, the castor-training commit and whether
-  the tree was dirty, the seed, the steps, the checkpoint.
+* policy_trace.npz: one episode of the policy in the training environment, with the run's rig and settings
+  (scripts/tools/capture_policy_trace.py, which starts Isaac Sim), the reference castor-main's check_model.py replays;
+  --no-trace skips it;
+* model.yaml: what castor_policy needs (castor_common/models.py), read from the run's saved config and its rig (the
+  copy train.py keeps in params/rig/), plus where it came from: the setup and the sha256 of its setup.yaml, the
+  castor-training commit and whether the tree was dirty, the seed, the steps, the checkpoint.
 
-Take-off and lift heights are not training quantities: they are copied from the setup's active policy, and say so.
---activate also writes policies/ACTIVE. Needs no Isaac Sim (torch, numpy, PyYAML, onnxruntime).
+Take-off and lift heights are not training quantities: --takeoff-height and --lift-height give them, else they are
+copied from the setup's active policy, and the header says so. --activate also writes policies/ACTIVE.
+Run it with the simulation image's Python (torch, numpy, PyYAML, onnxruntime; Isaac Sim for the trace).
 """
 from __future__ import annotations
 
@@ -23,7 +27,6 @@ import argparse
 import datetime
 import hashlib
 import importlib.util
-import math
 import os
 import subprocess
 import sys
@@ -36,7 +39,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 PKG = REPO / "source" / "castor_training" / "castor_training"
-RIG_FILE = PKG / "assets" / "data" / "AMR" / "flycastor_s500_data" / "s500_rig.yaml"
+LEGACY_RIG = PKG / "assets" / "data" / "legacy_rig" / "rig.yaml"   # for runs from before train.py kept its rig
 TOLERANCE = 1e-4
 
 
@@ -107,28 +110,47 @@ def export(checkpoint: Path, out: Path) -> list[dict]:
     return slots
 
 
-def rig_section(setup: dict, active: dict | None) -> dict:
-    """The rig as the task built it (s500_rig.yaml), and the heights copied from the setup's active policy."""
-    rig = read_yaml(RIG_FILE)
-    n, p = int(rig["num_drones"]), rig["payload"]
-    angles = [p["angle_offset_deg"] + i * 360.0 / n for i in range(n)]
+def run_rig(run: Path) -> dict:
+    """The rig the run trained on: the summary train.py keeps in params/rig/ (castor_assets.training_rig)."""
+    path = run / "params" / "rig" / "rig.yaml"
+    return read_yaml(path if path.is_file() else LEGACY_RIG)
+
+
+def rig_section(setup: dict, rig: dict, active_id: str | None, active: dict | None, heights: dict) -> tuple[dict, str]:
+    """The package's rig block from the run's rig, with the take-off and lift heights; and where the heights came from."""
     out = {
         "config": setup["rig"]["config"],
-        "cable_length": float(rig["cable"]["length"]),
-        "payload_height": float(p["height"]),
-        "mount_local": [0.0, 0.0, float(rig["drone"]["mount_offset_z"])],
-        "anchors_local": [[round(p["anchor_radius"] * math.cos(math.radians(a)), 6),
-                           round(p["anchor_radius"] * math.sin(math.radians(a)), 6), float(p["anchor_height"])]
-                          for a in angles],
-        "drone_yaw_deg": [round(a % 360.0, 6) for a in angles],
+        "cable_length": float(rig["cable_length"]),
+        "payload_height": float(rig["payload_height"]),
+        "mount_local": [float(x) for x in rig["mount_local"]],
+        "anchors_local": [[float(x) for x in a] for a in rig["anchors_local"]],
+        "drone_yaw_deg": [float(x) for x in rig["drone_yaw_deg"]],
     }
     prev = (active or {}).get("rig") or {}
+    said = []
     for k in ("takeoff_height", "lift_height"):
-        if k in prev:
+        if heights.get(k) is not None:
+            out[k] = float(heights[k])
+            said.append(f"{k} given")
+        elif k in prev:
             out[k] = prev[k]
+            said.append(f"{k} copied from {setup['name']}/{active_id}")
     if "lift_height" not in out:
-        raise SystemExit("the setup's active policy gives no rig.lift_height to copy; pass one in a later version")
-    return out
+        raise SystemExit(f"{setup['name']} has no active policy to copy rig.lift_height from: pass --lift-height "
+                         "(and --takeoff-height)")
+    return out, "; ".join(said)
+
+
+def trace(task: str, checkpoint: Path, run: Path, out: Path) -> None:
+    """policy_trace.npz: one episode in the training environment with the run's rig and settings (Isaac Sim)."""
+    cmd = [sys.executable, str(HERE / "tools" / "capture_policy_trace.py"), "--task", task, "--checkpoint",
+           str(checkpoint), "--run", str(run), "--out", str(out)]
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    lines = [l for l in (done.stdout + done.stderr).splitlines() if l.startswith(("wrote", "  {", "episode", "Traceback"))
+             or "Error" in l]
+    print("\n".join(lines[-6:]))
+    if done.returncode != 0 or not out.is_file():
+        raise SystemExit(f"the policy trace failed (exit {done.returncode}); rerun with --no-trace to skip it")
 
 
 def main() -> int:
@@ -138,6 +160,9 @@ def main() -> int:
     ap.add_argument("--id")
     ap.add_argument("--activate", action="store_true")
     ap.add_argument("--description", default="")
+    ap.add_argument("--takeoff-height", type=float, help="m above home for PX4's take-off (default: the active policy's)")
+    ap.add_argument("--lift-height", type=float, help="payload centre above the ground when the policy takes over")
+    ap.add_argument("--no-trace", action="store_true", help="skip policy_trace.npz (it needs Isaac Sim)")
     a = ap.parse_args()
 
     run = a.run.resolve()
@@ -150,7 +175,10 @@ def main() -> int:
     setup = so.load(sdir, st["name"])
     if setup["_sha256"] != st["sha256"]:
         print(f"note: {st['name']}/setup.yaml changed since the run ({st['sha256'][:12]} then, {setup['_sha256'][:12]} now)")
-    so.overrides(setup, st["task"])     # still trainable by this task (team size, rig)
+    rig = run_rig(run)
+    if rig["config"] != setup["rig"]["config"] or rig["num_drones"] != (setup.get("team") or {}).get("drones"):
+        raise SystemExit(f"the run trained {rig['num_drones']} drones on {rig['config']}; setup {st['name']} now flies "
+                         f"{(setup.get('team') or {}).get('drones')} on {setup['rig']['config']}")
     pdir = Path(setup["_dir"]) / "policies"
     active_id = (pdir / "ACTIVE").read_text().strip() if (pdir / "ACTIVE").is_file() else None
     active = read_yaml(pdir / active_id / "model.yaml") if active_id else None
@@ -165,6 +193,8 @@ def main() -> int:
     out.mkdir(parents=True)
     try:
         slots = export(checkpoint, out)
+        if not a.no_trace:
+            trace(st["task"], checkpoint, run, out / "policy_trace.npz")
     except BaseException:
         for f in out.iterdir():
             f.unlink()
@@ -224,11 +254,13 @@ def main() -> int:
                     | {"goal_achieved_range": float(env["goal_achieved_range"]),
                        "goal_achieved_ori_range": float(env["goal_achieved_ori_range"])},
         "flight": flight,
-        "rig": rig_section(setup, active),
+        "rig": None,
     }
+    manifest["rig"], heights_from = rig_section(setup, rig, active_id, active, {"takeoff_height": a.takeoff_height,
+                                                                                "lift_height": a.lift_height})
     header = (f"# One exported policy and everything needed to fly it. See setups/README.md.\n"
               f"# Written by castor-training scripts/package.py from {manifest['source']['experiment']}.\n"
-              f"# rig.takeoff_height and rig.lift_height are copied from {st['name']}/{active_id} (not training quantities).\n\n")
+              f"# rig.takeoff_height and rig.lift_height are not training quantities: {heights_from}.\n\n")
     (out / "model.yaml").write_text(header + yaml.safe_dump(manifest, sort_keys=False, default_flow_style=None, width=120))
     if a.activate:
         (pdir / "ACTIVE").write_text(pid + "\n")

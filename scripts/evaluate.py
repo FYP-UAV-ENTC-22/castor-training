@@ -73,7 +73,7 @@ import castor_training  # noqa: F401  -- registers the CASTOR tasks
 from isaaclab.envs import ViewerCfg
 from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
 
-# The termination flags MARLHoverEnv._get_dones() leaves on the environment; missing ones are skipped.
+# The termination flags CastorHoverEnv._get_dones() leaves on the environment; missing ones are skipped.
 TERMINATION_FLAGS = (
     "cable_slack",
     "drone_overspeed",

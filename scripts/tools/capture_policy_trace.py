@@ -15,9 +15,12 @@ of them consumed and produced, step by step, so they can be checked against it:
 
 Row k of every array belongs to the same policy step. The episode is cut at the first reset.
 
-    ~/isaacsim/python.sh scripts/tools/capture_policy_trace.py \\
+    /isaac-sim/python.sh scripts/tools/capture_policy_trace.py \\
         --task Castor-S500-PX4-Hover-v0 \\
-        --checkpoint logs/skrl/<experiment>/<run>/checkpoints/best_agent.pt
+        --checkpoint logs/skrl/<experiment>/<run>/checkpoints/best_agent.pt [--run logs/skrl/<experiment>/<run>]
+
+--run takes the rig and the settings the trace depends on (setpoints, action clamp, history, goal box) from the run's
+saved config (params/env.yaml), so the trace matches what the run trained; scripts/package.py passes it.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ parser.add_argument("--task", default="Castor-S500-PX4-Hover-v0")
 parser.add_argument("--checkpoint", type=Path, required=True)
 parser.add_argument("--steps", type=int, default=400)
 parser.add_argument("--out", type=Path, default=None, help="default: <run>/exported/policy_trace.npz")
+parser.add_argument("--run", type=Path, default=None, help="take the rig and the trace's settings from this run")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.headless = True
@@ -50,17 +54,32 @@ from skrl.utils.runner.torch import Runner  # noqa: E402
 import castor_training  # noqa: F401, E402  -- registers the tasks
 
 
+# what the trace depends on, taken from a run's saved config (--run)
+RUN_KEYS = ("rig", "history_len", "setpoint_step_scale", "setpoint_max_speed", "setpoint_leash", "action_clip",
+            "goal_range", "drone_point")
+
+
 def main() -> None:
     env_cfg = parse_env_cfg(args.task, device=args.device, num_envs=1)
-    # The trace is a reference for arithmetic: the observation must be the recorded state, exactly. Tasks that give
-    # the policy a noisy, delayed state are recorded without either.
-    for name in ("drone_pos_noise_std", "drone_rot_noise_std", "drone_lin_vel_noise_std", "drone_ang_vel_noise_std",
-                 "payload_pos_noise_std", "payload_rot_noise_std"):
-        setattr(env_cfg, name, 0.0)
-    env_cfg.obs_delay_steps_range = (0, 0)
-    env_cfg.payload_obs_delay_steps = 0
-    if hasattr(env_cfg, "flight_stack"):
-        env_cfg.flight_stack = None  # the task that models the flight stack: the estimators and links are noise and delay too
+    # The trace is a reference for arithmetic: the observation must be the recorded state, exactly. The flight stack
+    # model gives the policy a noisy, delayed state (its estimators and links), so the trace is recorded without it.
+    env_cfg.flight_stack = None
+    if args.run is not None:
+        import yaml
+
+        class Loader(yaml.SafeLoader):
+            """Isaac Lab's dump_yaml writes tuples as !!python/tuple."""
+
+        Loader.add_constructor("tag:yaml.org,2002:python/tuple", lambda l, n: tuple(l.construct_sequence(n)))
+        Loader.add_multi_constructor("tag:yaml.org,2002:python/", lambda l, s, n: None)
+        saved = yaml.load((args.run / "params" / "env.yaml").read_text(), Loader=Loader)
+        for key in RUN_KEYS:
+            if key in saved:
+                setattr(env_cfg, key, saved[key])
+        if getattr(env_cfg, "rig", None) and not Path(env_cfg.rig).is_dir():
+            env_cfg.rig = str(args.run / "params" / "rig")   # the rig folder is gone: the run's own copy of it
+    if hasattr(env_cfg, "resolve_rig"):
+        env_cfg.resolve_rig()
     agent_cfg = load_cfg_from_registry(args.task, "skrl_mappo_cfg_entry_point")
     env_cfg.seed = agent_cfg["seed"]
     env = gym.make(args.task, cfg=env_cfg)

@@ -1,19 +1,27 @@
 """A castor-main setup as Hydra overrides of a castor-training task (train.py --setup).
 
-A setup (castor-main setups/README.md) holds every number of one team configuration. Its `runner:` section sets the
-onboard thresholds; the same numbers are what the training environment rewards and ends episodes on, so training
-reads them from the same place. Only PyYAML: no Isaac Sim needed, so it is tested on its own.
+A setup (castor-main setups/README.md) holds every number of one team configuration. Training reads two parts of it:
 
-    overrides(load(setups_dir, "s500-disc-3m"))  ->  ["env.goal_achieved_range=0.3", ...]
+* `runner:`: the onboard thresholds. The same numbers are what the training environment rewards and ends episodes on,
+  so they become env overrides (RUNNER_TO_ENV); the runner keys that only exist onboard are accepted and not passed.
+* `rig:`: the rig the team flies. castor-main's castor_assets builds its training articulation (training_rig.py) from
+  the rig file, its vehicle file and, for the real rig, castor-cad's physics file, into a folder under logs/rigs/
+  named after the setup and the rig's hash; the task's `rig` field names that folder. The team size comes with it:
+  the task makes one agent per drone. The legacy rig (payload_rig_marl_s500.yaml, setup s500-disc-3m) is the task's
+  frozen default and is not rebuilt, so the policies trained on it keep their exact environment.
 
-A setup this task cannot train yet is refused, never trained on something else: another team size, or a rig the
-task does not build (today it builds the rig in assets/data/AMR/flycastor_s500_data/s500_rig.yaml, castor-main's
-payload_rig_marl_s500.yaml).
+Needs PyYAML, and numpy for the rig: no Isaac Sim, so it is tested on its own.
+
+    overrides(load(setups_dir(), "s500-rigv02-3x3m"), "Castor-S500-PX4-Hover-v0")
+        ->  ["env.goal_achieved_range=0.3", ..., "env.rig=<castor-training>/logs/rigs/s500-rigv02-3x3m-<hash>"]
 """
 from __future__ import annotations
 
 import hashlib
 import os
+import shutil
+import sys
+import tempfile
 
 import yaml
 
@@ -27,11 +35,17 @@ RUNNER_TO_ENV = {
     "drone_speed_soft": "drone_speed_soft_limit",
     "drone_speed_limit": "drone_speed_limit",
 }
-# What each task trains: team size and the castor-main rig file it builds.
-TASKS = {
-    "Castor-S500-PX4-Hover-v0": {"drones": 3, "rig": "payload_rig_marl_s500.yaml"},
-    "Castor-S500-PX4-Hover-His-v0": {"drones": 3, "rig": "payload_rig_marl_s500.yaml"},
+# Runner keys that only exist onboard (castor_common RUNNER_KEYS): accepted, not passed to training.
+NOT_IN_TRAINING = {
+    "rate_hz", "velocity_filter_s", "velocity_gain", "leg_box_fraction", "command_timeout_s", "state_timeout_s",
+    "handover_taut_tolerance", "handover_min_clearance", "lift_height", "lift_speed", "lift_accel", "lift_max_climb",
 }
+# The tasks a setup can train.
+TASKS = ("Castor-S500-PX4-Hover-v0", "Castor-S500-PX4-Hover-His-v0")
+# Rig files whose training articulation is the task's frozen default (castor_training/assets/data/legacy_rig).
+LEGACY_RIGS = {"payload_rig_marl_s500.yaml"}
+# castor-training's checkout: source/castor_training/castor_training/setup_overrides.py
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 
 class SetupError(Exception):
@@ -67,27 +81,72 @@ def load(sdir: str, name: str | None = None) -> dict:
     return dict(data, _dir=os.path.dirname(path), _sha256=hashlib.sha256(raw).hexdigest())
 
 
-def overrides(setup: dict, task: str) -> list[str]:
-    """Hydra overrides (env.<field>=<value>) that make `task` train what `setup` flies. Refuses what it cannot train."""
-    want = TASKS.get(task)
-    if want is None:
+def overrides(setup: dict, task: str, rigs_dir: str | None = None) -> list[str]:
+    """Hydra overrides (env.<field>=<value>) that make `task` train what `setup` flies. Refuses what it cannot train.
+
+    Builds the setup's training rig into `rigs_dir` (default logs/rigs/ in castor-training) unless it is the legacy rig.
+    """
+    if task not in TASKS:
         raise SetupError(f"{task} has no setup mapping (known: {', '.join(TASKS)})")
-    n = (setup.get("team") or {}).get("drones")
-    if n != want["drones"]:
-        raise SetupError(f"setup {setup['name']} has {n} drones; {task} trains {want['drones']}")
-    rig = (setup.get("rig") or {}).get("config")
-    if rig != want["rig"]:
-        raise SetupError(f"setup {setup['name']} flies rig {rig}; {task} builds {want['rig']} "
-                         "(training on another rig needs the rig generator, castor-training phase 3)")
     runner = setup.get("runner") or {}
     unknown = sorted(set(runner) - set(RUNNER_TO_ENV) - NOT_IN_TRAINING)
     if unknown:
         raise SetupError(f"setup {setup['name']}: runner keys training does not know: {', '.join(unknown)}")
-    return [f"env.{RUNNER_TO_ENV[k]}={float(v)!r}" for k, v in sorted(runner.items()) if k in RUNNER_TO_ENV]
+    out = [f"env.{RUNNER_TO_ENV[k]}={float(v)!r}" for k, v in sorted(runner.items()) if k in RUNNER_TO_ENV]
+    rig = (setup.get("rig") or {}).get("config")
+    if not rig:
+        raise SetupError(f"setup {setup['name']} names no rig (rig.config)")
+    n = (setup.get("team") or {}).get("drones")
+    if rig not in LEGACY_RIGS:
+        out.append(f"env.rig={build_rig(setup, rigs_dir)}")
+    elif n != 3:
+        raise SetupError(f"setup {setup['name']} has {n} drones; its rig {rig} (the legacy rig) has 3")
+    return out
 
 
-# Runner keys that only exist onboard (castor_common RUNNER_KEYS): accepted, not passed to training.
-NOT_IN_TRAINING = {
-    "rate_hz", "velocity_filter_s", "velocity_gain", "leg_box_fraction", "command_timeout_s", "state_timeout_s",
-    "handover_taut_tolerance", "handover_min_clearance", "lift_height", "lift_speed", "lift_accel", "lift_max_climb",
-}
+def assets_dir(setup: dict) -> str:
+    """$CASTOR_ASSETS, else castor-main's components/simulation/assets next to the setups/ the setup is in."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(setup["_dir"])))
+    d = os.environ.get("CASTOR_ASSETS") or os.path.join(root, "components", "simulation", "assets")
+    if not os.path.isfile(os.path.join(d, "castor_assets", "training_rig.py")):
+        raise SetupError(f"no castor_assets.training_rig in {d}: the setups/ is not in a castor-main checkout with it")
+    return d
+
+
+def build_rig(setup: dict, rigs_dir: str | None = None) -> str:
+    """Build the setup's training rig with castor-main's castor_assets; returns its folder, rigs_dir/<setup>-<hash>.
+
+    The hash is over the three files it writes, so the same rig reuses its folder (and the USD Isaac Lab converts it
+    to on first use) and a changed rig, or a changed summary of it, gets a new one.
+    """
+    d = assets_dir(setup)
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    from castor_assets import config as C
+    from castor_assets import training_rig as T
+
+    rigs_dir = rigs_dir or os.path.join(REPO, "logs", "rigs")
+    os.makedirs(rigs_dir, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=".building-", dir=rigs_dir)
+    try:
+        try:
+            summary = T.write(setup["rig"]["config"], tmp)
+        except (C.ConfigError, OSError) as e:
+            raise SetupError(f"setup {setup['name']}: rig {setup['rig']['config']}: {e}") from None
+        n = (setup.get("team") or {}).get("drones")
+        if summary["num_drones"] != n:
+            raise SetupError(f"setup {setup['name']} has {n} drones, its rig {setup['rig']['config']} "
+                             f"{summary['num_drones']}")
+        digest = hashlib.sha256()
+        for name in ("rig.urdf", "spawn.yaml", "rig.yaml"):
+            with open(os.path.join(tmp, name), "rb") as f:
+                digest.update(f.read())
+        final = os.path.join(rigs_dir, f"{setup['name']}-{digest.hexdigest()[:12]}")
+        if os.path.isdir(final):
+            return final
+        os.replace(tmp, final)
+        tmp = None
+        return final
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
