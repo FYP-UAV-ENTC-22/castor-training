@@ -57,7 +57,8 @@ def test_a_new_rig_is_built_once_and_its_team_size_checked(tmp_path, monkeypatch
     out = so.overrides(s, TASK, str(rigs))
     rig = out[-1].split("=", 1)[1]
     assert out[-1].startswith("env.rig=") and os.path.basename(rig).startswith("s500-test-")
-    assert sorted(os.listdir(rig)) == ["rig.urdf", "rig.yaml", "spawn.yaml"]
+    assert sorted(os.listdir(rig)) == ["meshes", "rig.urdf", "rig.yaml", "spawn.yaml"]   # castor-cad's meshes too
+    assert len(os.listdir(os.path.join(rig, "meshes"))) == open(os.path.join(rig, "rig.urdf")).read().count("<mesh ")
     summary = yaml.safe_load(open(os.path.join(rig, "rig.yaml")))
     assert summary["num_drones"] == 3 and summary["payload"]["mass"] == 2.038   # from castor-cad's physics file
     assert so.overrides(s, TASK, str(rigs))[-1] == out[-1]                     # the same rig: the same folder
