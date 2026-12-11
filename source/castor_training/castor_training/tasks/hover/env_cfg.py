@@ -249,6 +249,15 @@ class CastorHoverEnvCfg(DirectMARLEnvCfg):
     hold_still_goal_gate = 0.20  # m
     hold_still_speed_scale = 0.15  # m/s
 
+    # Payload drop: in this share of episodes the payload falls off its rig at a time drawn from payload_drop_time_range
+    # (castor-cad's payload latch). The rig flies on, lighter. PhysX cannot switch off a joint inside a running
+    # articulation (measured 2026-12-11: the joint stayed attached), so the drop is the payload body taking the rig's
+    # own mass, centre of mass and inertia (the rig's rig.yaml payload_drop, from castor-cad's physics file), scaled
+    # like the randomized mass of the rig with its payload; they come back on reset. Needs a rig whose physics file
+    # has the rig and its payload as separate bodies. 0: never.
+    payload_drop_probability: float = 0.0
+    payload_drop_time_range: tuple[float, float] = (2.0, 15.0)  # s into the episode
+
     # the payload's goal pose, drawn every episode
     goal_range = {
         "pos_x": (-1.0, 1.0),

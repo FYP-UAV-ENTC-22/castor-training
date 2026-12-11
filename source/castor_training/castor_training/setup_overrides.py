@@ -116,8 +116,8 @@ def assets_dir(setup: dict) -> str:
 def build_rig(setup: dict, rigs_dir: str | None = None) -> str:
     """Build the setup's training rig with castor-main's castor_assets; returns its folder, rigs_dir/<setup>-<hash>.
 
-    The hash is over the generated rig.urdf and spawn.yaml, so the same rig reuses its folder (and the USD Isaac Lab
-    converts it to on first use) and a changed rig gets a new one.
+    The hash is over the three files it writes, so the same rig reuses its folder (and the USD Isaac Lab converts it
+    to on first use) and a changed rig, or a changed summary of it, gets a new one.
     """
     d = assets_dir(setup)
     if d not in sys.path:
@@ -138,7 +138,7 @@ def build_rig(setup: dict, rigs_dir: str | None = None) -> str:
             raise SetupError(f"setup {setup['name']} has {n} drones, its rig {setup['rig']['config']} "
                              f"{summary['num_drones']}")
         digest = hashlib.sha256()
-        for name in ("rig.urdf", "spawn.yaml"):
+        for name in ("rig.urdf", "spawn.yaml", "rig.yaml"):
             with open(os.path.join(tmp, name), "rb") as f:
                 digest.update(f.read())
         final = os.path.join(rigs_dir, f"{setup['name']}-{digest.hexdigest()[:12]}")

@@ -11,7 +11,8 @@ episodes that ended, with why.
     /isaac-sim/python.sh scripts/tools/hover_check.py --setup s500-rigv02-3x3m --num_envs 1 --seconds 60 --gui
 
 --gui opens Isaac Sim's window instead of running headless, to look at the rig: its drones, cables and anchors.
-Without --setup it flies the task's default (legacy) rig.
+--drop-at T drops the payload of every env T seconds in (the task's payload drop). Without --setup it flies the
+task's default (legacy) rig.
 """
 import argparse
 import os
@@ -27,6 +28,7 @@ parser.add_argument("--seconds", type=float, default=10.0)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--no-stack", action="store_true", help="give RAPTOR the true state (no flight stack model)")
 parser.add_argument("--gui", action="store_true", help="open the Isaac Sim window")
+parser.add_argument("--drop-at", type=float, default=None, metavar="T", help="drop every payload T seconds in")
 args, _ = parser.parse_known_args()
 
 # the setup's rig and thresholds, before the app starts (setup_overrides needs no Isaac Sim)
@@ -65,6 +67,9 @@ def main() -> int:
     cfg.episode_length_s = max(cfg.episode_length_s, args.seconds + 1.0)
     if args.no_stack:
         cfg.flight_stack = None
+    if args.drop_at is not None:
+        cfg.payload_drop_probability = 1.0
+        cfg.payload_drop_time_range = (args.drop_at, args.drop_at)
     env = gym.make(args.task, cfg=cfg)
     u = env.unwrapped
     summary = u.cfg.resolve_rig()
@@ -113,12 +118,13 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    code = 1
     try:
         code = main()
-    except Exception:  # Kit swallows uncaught exceptions and still exits 0
+    except Exception:  # Kit swallows uncaught exceptions and still exits 0, and can hang closing after one
         import traceback
 
         traceback.print_exc()
+        sys.stdout.flush()
+        os._exit(1)
     simulation_app.close()
     sys.exit(code)

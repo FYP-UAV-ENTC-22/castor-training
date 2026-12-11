@@ -18,6 +18,7 @@
 #   SEED            42          ALGORITHM     MAPPO       MAX_RESTARTS 3
 #   SKRL_PATH       checkout of the skrl fork the agent yamls need (see the README); put first on PYTHONPATH if set
 #   LOG             output of all attempts (default logs/skrl/<EXPERIMENT_DIR>/train_<start time>.log)
+#   PYTHON          the Isaac Lab Python (default python; in the simulation container /isaac-sim/python.sh)
 # Other arguments go to train.py as Hydra overrides; agent.agent.mini_batches=8 keeps a 4096-env PPO update within
 # 16 GB of GPU memory.
 set -u
@@ -28,6 +29,7 @@ ROLLOUTS=${ROLLOUTS:-128}
 SEED=${SEED:-42}
 ALGORITHM=${ALGORITHM:-MAPPO}
 MAX_RESTARTS=${MAX_RESTARTS:-3}
+PYTHON=${PYTHON:-python}  # the Isaac Lab Python; in the simulation container /isaac-sim/python.sh
 
 cd "$(dirname "$0")/../.."
 ROOT=logs/skrl/$EXPERIMENT_DIR
@@ -42,7 +44,7 @@ marker=$(mktemp)
 trap 'rm -f "$marker"' EXIT
 common=(--task "$TASK" --headless --num_envs "$NUM_ENVS" --algorithm "$ALGORITHM" --seed "$SEED")
 echo "[runner] start $(date) commit $(git rev-parse --short HEAD) iterations $ITERATIONS args: ${common[*]} $*" >> "$LOG"
-python -u scripts/train.py "${common[@]}" --max_iterations "$ITERATIONS" "$@" >> "$LOG" 2>&1
+"$PYTHON" -u scripts/train.py "${common[@]}" --max_iterations "$ITERATIONS" "$@" >> "$LOG" 2>&1
 code=$?
 
 done_steps=0
@@ -63,7 +65,7 @@ while [ $code -ne 0 ] && [ $attempt -lt "$MAX_RESTARTS" ]; do
   echo "[runner] exit $code at $(date); restart $attempt with $left iterations ${ckpt:-from scratch}" >> "$LOG"
   [ $left -le 0 ] && break
   sleep 60
-  python -u scripts/train.py "${common[@]}" --max_iterations "$left" "$@" "${resume[@]}" >> "$LOG" 2>&1
+  "$PYTHON" -u scripts/train.py "${common[@]}" --max_iterations "$left" "$@" "${resume[@]}" >> "$LOG" 2>&1
   code=$?
 done
 echo "[runner] finished with exit $code at $(date)" >> "$LOG"

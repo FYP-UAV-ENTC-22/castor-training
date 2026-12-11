@@ -57,7 +57,7 @@ class CastorHoverEnv(DirectMARLEnv):
 
     def __init__(self, cfg: CastorHoverEnvCfg, render_mode: str | None = None, **kwargs):
         # the agents, their spaces and the robot follow the rig (env_cfg.py), before the base class reads them
-        cfg.resolve_rig()
+        self.rig = cfg.resolve_rig()
         super().__init__(cfg, render_mode, **kwargs)
 
         # body indices
@@ -208,6 +208,12 @@ class CastorHoverEnv(DirectMARLEnv):
         self.body_pos_outside = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self.time_out = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
 
+        # Payload drop (cfg.payload_drop_probability): when each environment's payload drops this episode (inf: not this
+        # episode), whether it has, and the payload body's mass properties with and without its payload.
+        self._drop_time = torch.full((self.num_envs,), float("inf"), device=self.device)
+        self._dropped = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._drop_props = self._payload_drop_properties() if cfg.payload_drop_probability > 0.0 else None
+
         # debug vis
         self.set_debug_vis(cfg.debug_vis)
 
@@ -224,6 +230,8 @@ class CastorHoverEnv(DirectMARLEnv):
         light_cfg.func("/World/Light", light_cfg)
 
     def _pre_physics_step(self, actions: dict[str, torch.Tensor]) -> None:
+        if self._drop_props is not None:
+            self._drop_payloads()
         if self.cfg.action_clip is not None:
             actions = {agent: a.clamp(-self.cfg.action_clip, self.cfg.action_clip) for agent, a in actions.items()}
         for agent in self.cfg.possible_agents:
@@ -231,6 +239,44 @@ class CastorHoverEnv(DirectMARLEnv):
             self.prev_actions[agent][:] = self.actions[agent]
             self.actions[agent][:] = actions[agent]
         self._update_setpoints(actions)
+
+    def _payload_drop_properties(self):
+        """The payload body's mass, centre of mass and inertia per environment: as carried (after the startup mass
+        randomization), and dropped (the rig's own, scaled by the same ratio). All on the CPU, as PhysX takes them."""
+        drop = self.rig.get("payload_drop")
+        if drop is None:
+            raise ValueError(f"payload_drop_probability needs a rig whose payload can drop: {self.cfg.rig or 'the legacy rig'} "
+                             "has no payload_drop in its rig.yaml (castor-cad's physics file with rig and payload bodies)")
+        view, b = self.robot.root_physx_view, self._payload_idx[0]
+        carried = (view.get_masses()[:, b].clone(), view.get_coms()[:, b].clone(), view.get_inertias()[:, b].clone())
+        ratio = carried[0] / float(self.rig["payload"]["mass"])
+        coms = carried[1].clone()
+        coms[:, :3] = torch.tensor(drop["com"], dtype=coms.dtype)
+        coms[:, 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=coms.dtype)  # x y z w; set_inertias turns it to the principal axes
+        dropped = (float(drop["mass"]) * ratio, coms,
+                   torch.tensor(drop["inertia"], dtype=carried[2].dtype).reshape(1, 9) * ratio[:, None])
+        return carried, dropped
+
+    def _set_payload_properties(self, env_ids: torch.Tensor, props) -> None:
+        view, b = self.robot.root_physx_view, self._payload_idx[0]
+        ids = env_ids.cpu()
+        masses, coms, inertias = view.get_masses(), view.get_coms(), view.get_inertias()
+        masses[ids, b], coms[ids, b], inertias[ids, b] = props[0][ids], props[1][ids], props[2][ids]
+        view.set_masses(masses, ids)
+        view.set_coms(coms, ids)
+        view.set_inertias(inertias, ids)
+        # the centre-of-mass offsets changed: read them again (_keep_com_offsets_cached)
+        if hasattr(self.robot.data, "_body_com_pose_b"):
+            self.robot.data._body_com_pose_b.timestamp = -1.0
+        self._keep_com_offsets_cached()
+
+    def _drop_payloads(self) -> None:
+        """Drop the payload of every environment whose drop time has come."""
+        due = ~self._dropped & (self.episode_length_buf * self.step_dt >= self._drop_time)
+        if due.any():
+            ids = due.nonzero(as_tuple=False).squeeze(-1)
+            self._dropped[ids] = True
+            self._set_payload_properties(ids, self._drop_props[1])
 
     # the setpoint state under the names it has always had
     @property
@@ -730,6 +776,18 @@ class CastorHoverEnv(DirectMARLEnv):
         for agent in self.cfg.possible_agents:
             self._observation_buffers[agent].reset(env_ids)
         self._cable_slack_time[env_ids] = 0.0
+
+        if self._drop_props is not None:
+            ids = torch.as_tensor(env_ids, device=self.device)
+            self.extras.setdefault("log", dict())["Metrics/payload_dropped"] = self._dropped[ids].float().mean()
+            back = ids[self._dropped[ids]]
+            if len(back):
+                self._set_payload_properties(back, self._drop_props[0])
+            self._dropped[ids] = False
+            low, high = self.cfg.payload_drop_time_range
+            drops = torch.rand(len(ids), device=self.device) < self.cfg.payload_drop_probability
+            self._drop_time[ids] = torch.where(drops, sample_uniform(low, high, (len(ids),), device=self.device),
+                                               torch.full((len(ids),), float("inf"), device=self.device))
 
         # log reward components
         if "log" not in self.extras:

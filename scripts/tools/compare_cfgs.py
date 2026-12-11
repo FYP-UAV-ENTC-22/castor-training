@@ -11,6 +11,7 @@ registers its tasks:
 Prints the fields only one config has, and every value that differs. Exits 1 if a field both have differs.
 """
 import argparse
+import os
 import sys
 
 from isaaclab.app import AppLauncher
@@ -58,13 +59,14 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    code = 1
     try:
         code = main()
-    except Exception:  # Kit swallows uncaught exceptions and still exits 0
+    except Exception:  # Kit swallows uncaught exceptions and still exits 0, and can hang closing after one
         import traceback
 
         traceback.print_exc()
+        sys.stdout.flush()
+        os._exit(1)
     sys.stdout.flush()
     simulation_app.close()
     sys.exit(code)
