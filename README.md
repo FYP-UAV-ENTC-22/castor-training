@@ -42,9 +42,14 @@ export PYTHONPATH=$PWD/source/castor_training
   names another setups folder.
 - `scripts/train_two_phase.sh` and `scripts/train_resumable.sh`: the long runs. `scripts/evaluate.py`: tracking
   metrics of a checkpoint. `scripts/tools/export_policy_onnx.py`, `capture_policy_trace.py`: the policy package.
+- `scripts/package.py <run>` writes the run's policy package into the setup it trained:
+  `setups/<setup>/policies/<id>/` with one ONNX file per drone (checked against PyTorch with ONNX Runtime), their
+  test vectors and `model.yaml` (the setup and the sha256 of its `setup.yaml`, this repo's commit, seed, steps).
+  `--activate` makes it the setup's active policy. castor-main's `castor-setup check` then checks it.
 - Unit tests that need no Isaac Sim: `python -m pytest tests`.
 
 ## Not here yet
 
-The policy package written into the setup at the end of a run, the team size following the setup, rigs other than
-`payload_rig_marl_s500.yaml` (one generator with castor-main's simulation assets), payload release, and `play.py`.
+The policy trace in the package (`scripts/tools/capture_policy_trace.py` by hand for now), the team size following
+the setup, rigs other than `payload_rig_marl_s500.yaml` (one generator with castor-main's simulation assets), payload
+release, and `play.py`.
