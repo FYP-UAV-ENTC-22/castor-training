@@ -23,7 +23,10 @@ from datetime import datetime
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 # tags as skrl and the hover env write them (checked on the 30 Nov 2026 run)
-STD_TAG = "Policy / Standard deviation (falcon1)"
+# The policy std: skrl names it per agent in some runs (30 Nov 2026), once for the shared MAPPO policy in others
+# (castor-training, 11 Dec 2026). The first of these the run has is used.
+STD_TAGS = ("Policy / Standard deviation (falcon1)", "Policy / Standard deviation")
+STD_TAG = STD_TAGS[0]
 POSITION_ERROR_TAG = "Metrics/pose_command/position_error"  # payload to commanded position (m), mean over envs
 LOSS_PREFIX = "Loss / "  # Policy, Value and Entropy loss
 SCRIPTS = ("train_two_phase.sh", "train_resumable.sh", "train.py")  # killed in this order
@@ -137,7 +140,8 @@ class Run:
         start = self.previous or (points[0].step, points[0].wall_time)
         rate = (last.step - start[0]) / (last.wall_time - start[1]) if last.wall_time > start[1] else None
         self.previous = (last.step, last.wall_time)
-        std = self.events.Scalars(STD_TAG)[-1].value if STD_TAG in tags else None
+        std_tag = next((t for t in STD_TAGS if t in tags), None)
+        std = self.events.Scalars(std_tag)[-1].value if std_tag else None
         log(
             f"phase {self.phase}  timestep {last.step:>7}  std {'-' if std is None else f'{std:.3f}'}"
             f"  position error {last.value:.3f} m  steps/s {'-' if rate is None else f'{rate:.2f}'}"
@@ -195,7 +199,7 @@ def main():
                 return 1
             if run.phase == 1 and not std_checked and timestep >= args.std_check_timestep:
                 if std is None:
-                    log(f"WARNING: no {STD_TAG!r} points at timestep {timestep}; std check at the next log point")
+                    log(f"WARNING: none of {STD_TAGS!r} at timestep {timestep}; std check at the next log point")
                 elif std > args.std_max:
                     stop_training(f"policy std {std:.3f} > {args.std_max} at timestep {timestep} of phase 1 ({run.path})")
                     return 1

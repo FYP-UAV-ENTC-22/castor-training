@@ -138,6 +138,7 @@ def main() -> None:
         "setpoint_step_scale": float(u.cfg.setpoint_step_scale),
         "setpoint_max_speed": u.cfg.setpoint_max_speed,
         "setpoint_leash": float(u.cfg.setpoint_leash),
+        "action_clip": u.cfg.action_clip,
     }
     np.savez(out_path, meta=np.array(str(meta)), **{k: np.array(v) for k, v in rows.items()})
     steps = len(rows["obs"])

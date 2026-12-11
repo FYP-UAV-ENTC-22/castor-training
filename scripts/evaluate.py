@@ -26,6 +26,8 @@ parser.add_argument("--num_envs", type=int, default=1024, help="Number of enviro
 parser.add_argument("--episodes", type=int, default=2, help="Run for this many episode lengths.")
 parser.add_argument("--steps", type=int, default=None, help="Run exactly this many steps instead (quick checks).")
 parser.add_argument("--seed", type=int, default=7, help="Environment seed (keep it apart from the training seed).")
+parser.add_argument("--run", type=str, default=None,
+                    help="Training run whose rig and flight settings to use (its params/env.yaml); default: the task's.")
 parser.add_argument("--stochastic", action="store_true", help="Sample actions as in training instead of the mean.")
 parser.add_argument("--settle_s", type=float, default=5.0, help="Steady state: the last this-many s of an episode.")
 parser.add_argument("--reach_m", type=float, default=0.1, help="Payload position error that counts as arrived.")
@@ -148,6 +150,25 @@ def main():
 
     env_cfg = parse_env_cfg(args_cli.task, device=args_cli.device, num_envs=args_cli.num_envs)
     env_cfg.seed = args_cli.seed
+    if args_cli.run:
+        # the rig and the settings the run trained with (a setup's rig and thresholds), from its saved config
+        import yaml
+
+        class Loader(yaml.SafeLoader):
+            """Isaac Lab's dump_yaml writes tuples as !!python/tuple."""
+
+        Loader.add_constructor("tag:yaml.org,2002:python/tuple", lambda l, n: tuple(l.construct_sequence(n)))
+        Loader.add_multi_constructor("tag:yaml.org,2002:python/", lambda l, s, n: None)
+        with open(os.path.join(args_cli.run, "params", "env.yaml")) as f:
+            saved = yaml.load(f, Loader=Loader)
+        for key in ("rig", "history_len", "setpoint_step_scale", "setpoint_max_speed", "setpoint_leash", "action_clip",
+                    "goal_range", "drone_point", "drone_speed_limit", "drone_speed_soft_limit", "hold_still_weight",
+                    "goal_achieved_range", "goal_achieved_ori_range", "payload_drop_probability",
+                    "payload_drop_time_range"):
+            if key in saved:
+                setattr(env_cfg, key, saved[key])
+        if getattr(env_cfg, "rig", "") and not os.path.isdir(env_cfg.rig):
+            env_cfg.rig = os.path.join(args_cli.run, "params", "rig")   # the rig folder is gone: the run's own copy
     if args_cli.video:
         env_cfg.viewer = ViewerCfg(
             eye=tuple(args_cli.camera_eye),
@@ -179,7 +200,10 @@ def main():
     agent = runner.agent
     print(f"[INFO] Loading checkpoint {checkpoint}")
     agent.load(checkpoint)
-    agent.enable_training_mode(False, apply_to_models=True)
+    if hasattr(agent, "enable_training_mode"):  # skrl >= 2.0
+        agent.enable_training_mode(False, apply_to_models=True)
+    else:  # skrl 1.4.3, the team fork the agent yamls need
+        agent.set_running_mode("eval")
 
     agents = list(env.possible_agents)
     n, device = base.num_envs, base.device
@@ -229,7 +253,10 @@ def main():
         observations, _ = env.reset()
         states = env.state()
         for step in range(total_steps):
-            actions, outputs = agent.act(observations, states, timestep=step, timesteps=total_steps)
+            if hasattr(agent, "enable_training_mode"):  # skrl >= 2.0: observations and the global state
+                actions, outputs = agent.act(observations, states, timestep=step, timesteps=total_steps)
+            else:  # skrl 1.4.3: each agent's observation only; returns (actions, log_prob, outputs)
+                actions, _, outputs = agent.act(observations, timestep=step, timesteps=total_steps)
             if not args_cli.stochastic:
                 actions = {uid: outputs[uid]["mean_actions"] for uid in agents}
             observations, rewards, terminated, truncated, _ = env.step(actions)
