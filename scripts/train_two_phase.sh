@@ -35,7 +35,7 @@ NUM_ENVS=${NUM_ENVS:-2048}
 SEED=${SEED:-42}
 export TASK=Castor-S500-PX4-Hover-v0
 export EXPERIMENT_DIR=mappo_castor_s500_px4_hover  # the agent yaml's agent.experiment.directory
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."  # the castor-training checkout
 
 if [ "${1:-}" != "--phases" ]; then
   # start the tmux session: the phases in window "phases", the watcher in window "watch"
@@ -74,7 +74,7 @@ OVERRIDES=(agent.agent.mini_batches="${MINI_BATCHES:-4}" agent.agent.entropy_los
 marker=$(mktemp)
 trap 'rm -f "$marker"' EXIT
 
-echo "[two-phase] start $(date) commit $(git rev-parse --short HEAD) name $NAME num_envs $NUM_ENVS seed $SEED" \
+echo "[two-phase] start $(date) commit $(git -c safe.directory="$PWD" rev-parse --short HEAD) name $NAME num_envs $NUM_ENVS seed $SEED" \
   "skrl ${SKRL_PATH:-(not set)} overrides ${OVERRIDES[*]}"
 echo "[two-phase] phase 1: 586 iterations, hold_still_weight 0.0; log $ROOT/train_${START}_p1.log"
 ITERATIONS=586 LOG=$ROOT/train_${START}_p1.log scripts/train_resumable.sh "${OVERRIDES[@]}" \

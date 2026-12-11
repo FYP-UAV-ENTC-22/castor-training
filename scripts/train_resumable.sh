@@ -31,7 +31,7 @@ ALGORITHM=${ALGORITHM:-MAPPO}
 MAX_RESTARTS=${MAX_RESTARTS:-3}
 PYTHON=${PYTHON:-python}  # the Isaac Lab Python; in the simulation container /isaac-sim/python.sh
 
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."  # the castor-training checkout
 ROOT=logs/skrl/$EXPERIMENT_DIR
 mkdir -p "$ROOT"
 LOG=${LOG:-$ROOT/train_$(date +%Y-%m-%d_%H-%M-%S).log}
@@ -43,7 +43,7 @@ export TQDM_MININTERVAL=${TQDM_MININTERVAL:-30}  # keep the progress bar from fl
 marker=$(mktemp)
 trap 'rm -f "$marker"' EXIT
 common=(--task "$TASK" --headless --num_envs "$NUM_ENVS" --algorithm "$ALGORITHM" --seed "$SEED")
-echo "[runner] start $(date) commit $(git rev-parse --short HEAD) iterations $ITERATIONS args: ${common[*]} $*" >> "$LOG"
+echo "[runner] start $(date) commit $(git -c safe.directory="$PWD" rev-parse --short HEAD) iterations $ITERATIONS args: ${common[*]} $*" >> "$LOG"
 "$PYTHON" -u scripts/train.py "${common[@]}" --max_iterations "$ITERATIONS" "$@" >> "$LOG" 2>&1
 code=$?
 
