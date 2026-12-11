@@ -1,0 +1,8 @@
+# The USD the URDF converter caches on first use
+source/castor_training/castor_training/assets/data/AMR/flycastor_s500/
+source/castor_training/castor_training/assets/data/AMR/flycastor/
+# Runs
+logs/
+outputs/
+__pycache__/
+*.egg-info/
